@@ -37,11 +37,8 @@ def parse_ask(path, src, year):
     t = re.sub(r'回答人[：:]\s*chenyiwei', '\n@@ANS@@\n', t)
     parts = re.split(r'提问人[：:]', t)
     out = []
-    titles = [(m.start(), m.group(1), m.group(2).strip())
-              for m in re.finditer(r'^#\s*(\d+)\s*[、．\.]\s*(.*)$', t, re.M)]
     for p in parts[1:]:
-        body_full = p
-        # title nearest before this chunk (in original text order is unreliable; use first # line inside)
+        # title 取本块内第一条 # 标题行（跨块的全局顺序不可靠）
         mt = re.search(r'^#\s*(\d+)\s*[、．\.]\s*(.*)$', p, re.M)
         title, no = (mt.group(2).strip(), mt.group(1)) if mt else ("", "")
         body = re.sub(r'^#\s*\d+\s*[、．\.].*$', '', p, flags=re.M)

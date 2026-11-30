@@ -64,6 +64,7 @@ for topic, k in PLAN.items():
         body = body[:900].replace("\n", " ")
         lines.append(f"【{topic}-{i} | {r['year']} | {r['title'] or '(无标题)'}】\n{body}\n")
     fn = os.path.join(BASE, "sample", f"{topic}.txt")
-    open(fn, "w", encoding="utf-8").write("\n".join(lines))
+    with open(fn, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
     print(f"{topic:12s} picked={len(picked):3d} chars={sum(len(x) for x in lines):7d}")
 print("total chars", sum(os.path.getsize(os.path.join(BASE,'sample',f)) for f in os.listdir(os.path.join(BASE,'sample'))))

@@ -82,7 +82,8 @@ for topic, k in PLAN.items():
         q, a = digest(r)
         lines.append(f"[{topic}-{i}|{r['year']}] 问：{q}\n→ 陈版结论：{a}\n")
     txt = "\n".join(lines)
-    open(os.path.join(BASE, "digest", topic + ".txt"), "w", encoding="utf-8").write(txt)
+    with open(os.path.join(BASE, "digest", topic + ".txt"), "w", encoding="utf-8") as fh:
+        fh.write(txt)
     total += len(txt); manifest.append((topic, len(picked), len(txt)))
 
 for t, n, c in manifest:
