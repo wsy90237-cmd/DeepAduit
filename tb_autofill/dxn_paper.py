@@ -24,7 +24,7 @@ from openpyxl.utils import get_column_letter
 
 from . import audit_index, dxn_templates, paper_materials, paper_sheets, sampling
 from .paper_sheets import MONEY, NUM, TEXT
-from .models import money, require_writable
+from .models import JournalRows, money, require_writable
 from .paper_pack import baseline_notes, default_conclusion
 
 TITLE_FONT = Font(name="宋体", size=14, bold=True)
@@ -1116,7 +1116,7 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
             sample_source = pick_source or ("无可供选择的序时账分录" if journal is not None else "未读取序时账")
             note = spec[2] + f" 样本来源：{sample_source}。"
             if journal is not None and not getattr(journal, "complete", True):
-                note += " 序时账已截取，抽样总体不完整。"
+                note += " 抽样总体不完整，请核对未覆盖的序时账分录。"
             spec = (spec[0], spec[1], note, spec[3], spec[4])
         elif title in ("分析程序表", "费用明细及分析表"):
             data = []
@@ -1140,7 +1140,7 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
                           "在已读取范围内未抽中候选，不表示不存在跨期事项。" if not cutoff_picks else
                           "样本仅用于筛选疑点，不代替业务归属期间的判断。")
             if journal is not None and not getattr(journal, "complete", True):
-                scope_note += " 序时账已按最近记录截取，抽样总体不完整，需补取未覆盖记录。"
+                scope_note += " 抽样总体不完整，请核对未覆盖的序时账分录。"
             spec = (spec[0], spec[1], spec[2] + " " + scope_note, spec[3], spec[4])
         else:
             data = paper_sheets.prefill(title, sheet_state, leaves)
@@ -1208,13 +1208,15 @@ def build_all(folder, *, subject_label, rows, resolve, papers=(), prepared_by=""
         name = getattr(paper, "name", "") or "未匹配"
         path = target_dir / f"{index_no} {name}.xlsx"
         procedures = procedures_for(index_no, name) if procedures_for else ()
-        scoped = []
-        for account in accounts:
-            scoped.extend((journals or {}).get(account.code) or [])
+        parts = [journals.get(account.code) for account in accounts] if journals else []
+        scoped = None
+        if any(part is not None for part in parts):
+            scoped = JournalRows((row for part in parts if part is not None for row in part),
+                                 complete=all(part is not None and getattr(part, "complete", True) for part in parts))
         evidence_rows = evidence_for(index_no) if evidence_for else ()
         build(path, paper=paper, subject_label=subject_label, rows=rows, resolve=resolve,
               prepared_by=prepared_by, reviewed_by=reviewed_by, when=when, procedures=procedures,
-              accounts=accounts, journal=scoped or None, sampler=sampler, evidence_rows=evidence_rows)
+              accounts=accounts, journal=scoped, sampler=sampler, evidence_rows=evidence_rows)
         materials = paper_materials.for_paper(index_no, name, enterprise=accounts[0].subject_id.startswith("excel-"))
         pending = paper_materials.pending(materials)
         total = totals(accounts, presentation_direction(paper, accounts))

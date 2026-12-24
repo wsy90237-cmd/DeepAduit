@@ -1,5 +1,6 @@
 """审计对话的本地账套入口。路径、候选与回复均不进入模型对话。"""
 
+from collections import Counter
 from pathlib import Path
 import re
 from tkinter import filedialog
@@ -430,8 +431,14 @@ def _confirm_excel(app, source, period, template, choices=None, approved=()):
                and (code not in source.names or excel_source.needs_review(code, name))]
     if not pending:
         if source.unmatched:
-            count = len(source.unmatched)
-            return _ask(app, f"有 {count} 条分录未匹配，借贷发生额各自合计为零。请核对差异再决定是否排除。",
+            counts = Counter(item.code for item in source.unmatched)
+            details = "、".join(f"{code}（{count} 条）" for code, count in counts.most_common(6))
+            if len(counts) > 6:
+                details += f" 等 {len(counts)} 个科目"
+            question = (f"余额表未列示的科目涉及 {len(source.unmatched)} 条分录，包括 {details}。\n"
+                        "这些科目的借方、贷方发生额各自抵消。请逐笔核对，确认后仅保留在差异清单，"
+                        "不计入 TB 或抽凭。")
+            return _ask(app, question,
                         ["查看差异"], lambda value: excel_ui.Review(app, source, on_loaded=loaded, choices=choices)
                         if value == "查看差异" else _confirm_excel(app, source, period, template, choices, approved))
         agent_ui._live_status(app, "正在汇总科目…")
@@ -440,11 +447,13 @@ def _confirm_excel(app, source, period, template, choices=None, approved=()):
 
     group = (missing or pending)[:6]
     if missing:
-        question = (f"缺少一级科目名称，能补充一下 {'、'.join(group)} 吗？\n"
-                    f"可以一起回复，例如「{group[0]} 科目名称」，多项用逗号分隔。")
-        options = []
+        hints = {code: source.root_hint(code) for code in group}
+        lines = [f"{code}  " + (f"建议「{name}」" if name else "请补充") for code, name in hints.items()]
+        question = (f"还有 {len(missing)} 个一级科目缺少原始名称，建议名需核对。\n" + "\n".join(lines)
+                    + f"\n可回复「{group[0]} 科目名称」，多项用逗号分隔。")
+        options = ["采用本组建议名"] if any(hints.values()) else []
     else:
-        lines = [f"{code}  {choices[code][0]}{'（推测名称）' if code not in source.names else ''}"
+        lines = [f"{code}  {choices[code][0]}{'（非原表名称）' if code not in source.names else ''}"
                  f"  ·  {choices[code][1]}  ·  {'损益' if choices[code][2] else '非损益'}" for code in group]
         question = (f"还有 {len(pending)} 个科目需要确认。这组按以下建议处理吗？\n" + "\n".join(lines)
                     + f"\n要修改方向和类别，可回复「{group[0]} 借 非损益」。")
@@ -455,7 +464,9 @@ def _confirm_excel(app, source, period, template, choices=None, approved=()):
             return excel_ui.Review(app, source, on_loaded=loaded, choices=choices)
         accepted = set(approved)
         updates = {}
-        if not missing and value in {"按建议继续", "确认导入", "确认", "是", "正确", "继续", "好的", "可以"}:
+        if missing and value == "采用本组建议名" and value in options:
+            updates = {code: (name, *choices[code][1:]) for code, name in hints.items() if name}
+        elif not missing and value in {"按建议继续", "确认导入", "确认", "是", "正确", "继续", "好的", "可以"}:
             accepted.update(group)
         else:
             for part in re.split(r"[,，;；、\n]", value):

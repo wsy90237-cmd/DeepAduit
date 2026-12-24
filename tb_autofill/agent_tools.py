@@ -636,7 +636,7 @@ def prepare_workpaper(context, arguments, runtime):
         "has_narrative": has_narrative,
         "analysis_missing": draft.get("analysis_missing") or [],
         "validation_warnings": (draft.get("validation_warnings") or [])[:10],
-    }, warnings + list(draft.get("validation_warnings") or [])) 
+    }, dict.fromkeys([*data.warnings, *warnings, *(draft.get("validation_warnings") or [])]))
 
 
 def _default_workpaper_path(context, paper):
@@ -702,10 +702,9 @@ def export_workpaper(context, arguments, runtime):
         except Exception:
             evidence = ()
     evidence = tuple(evidence or ())
-    warnings = list(prepared.get("warnings") or [])
     if EVIDENCE_READ_GAP in context.gaps:
-        data = replace(data, warnings=(*data.warnings, EVIDENCE_READ_GAP))
-        warnings.append(EVIDENCE_READ_GAP)
+        data = replace(data, warnings=tuple(dict.fromkeys((*data.warnings, EVIDENCE_READ_GAP))))
+    warnings = list(dict.fromkeys([*getattr(data, "warnings", ()), *(prepared.get("warnings") or [])]))
     next_steps = list(alternative_procedures(paper.index_no)) if not evidence else []
     if not evidence:
         if paper.index_no == "1-010":

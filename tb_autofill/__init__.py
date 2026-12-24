@@ -5,7 +5,7 @@ APP_NAME = "Attesta"
 
 # 业务模块单一清单：原生编译门槛与离线自检都从这里取，避免两处清单漂移。
 PRODUCT_MODULES = (
-    'auto_project', 'auto_intake_ui', 'excel_source', 'excel_ui',
+    'auto_project', 'auto_intake_ui', 'excel_source', 'excel_review', 'excel_ui',
     "ai", "analysis", "audit_index", "auditlog", "brand", "connections", "dialogs", "dxn", "dxn_paper",
     "dxn_programs", "dxn_templates", "fields", "gui", "knowledge", "knowledge_ui", "layout", "matching",
     "models", "paper_materials", "paper_pack", "paper_sheets", "papers", "reporting", "sampling", "settings",

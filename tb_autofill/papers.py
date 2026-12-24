@@ -321,7 +321,7 @@ def _journal_facts(journal, ledger, names=None):
         "count": len(journal),
         "complete": complete,
         "scope_note": ("所选年度至当前月份的分录，不含尚未读取的期后月份或下一年度记录。" if complete else
-                       "仅读取最近的有限条分录，不是完整年度总体；未覆盖记录及期后资料仍需补取。"),
+                       "仅覆盖有限条分录，全年总体不完整。请核对未覆盖记录及期后资料。"),
         "debit": _amount(debit),
         "credit": _amount(credit),
         "monthly": [{"month": slot["month"], "count": slot["count"],

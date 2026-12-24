@@ -219,7 +219,7 @@ class VoucherPicker(tk.Toplevel):
         self.rowconfigure(2, weight=1)
         note = "规则初选可调整；按凭证号、摘要或对方科目搜索，点击首列勾选。内部往来由项目组判断。"
         if not getattr(journal, "complete", True):
-            note += " 当前序时账已截取，样本总体不完整。"
+            note += " 样本总体不完整，请核对导入差异和读取上限。"
         note_label = tk.Label(self, text=note, bg=CARD, fg=SEC, font=(FONT, 9), anchor="w",
                               wraplength=1000, justify="left")
         note_label.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 4))

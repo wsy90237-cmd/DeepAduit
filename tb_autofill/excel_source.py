@@ -291,12 +291,20 @@ class Preview:
     unmatched: tuple
     fingerprints: tuple
 
+    def root_hint(self, code):
+        """编码参考不能补成来源原名。"""
+        return "" if code in self.names else _ROOT_HINTS.get(code, "")
+
+    def export_review(self, path):
+        from .excel_review import export_review
+        return export_review(self, path)
+
     def suggestions(self):
         result = {}
         for root in sorted({code[:4] for code in self.accounts}):
-            name = self.names.get(root, _ROOT_HINTS.get(root, "") if len(self.fingerprints) == 1 else "")
-            credit = root.startswith(("2", "4", "60", "61", "63")) or name in (
-                "累计折旧", "累计摊销", "坏账准备", "存货跌价准备", "固定资产减值准备", "无形资产减值准备")
+            name = self.names.get(root, self.root_hint(root) if len(self.fingerprints) == 1 else "")
+            credit = root.startswith(("2", "4", "60", "61", "63")) or name.endswith("减值准备") or name in (
+                "累计折旧", "累计摊销", "坏账准备", "存货跌价准备")
             result[root] = (name, "贷" if credit else "借", root.startswith("6"))
         return result
 
@@ -391,9 +399,10 @@ def journals(source, codes, limit):
                 if parent in groups:
                     groups[parent].append(item)
     result = {}
+    excluded = {parent for item in source.unmatched for parent in _parents(item.code)}
     for code, matches in groups.items():
         matches.sort(key=lambda item: (item.date, int(item.line)), reverse=True)
-        result[code] = JournalRows(matches[:limit], complete=len(matches) <= limit)
+        result[code] = JournalRows(matches[:limit], complete=code not in excluded and len(matches) <= limit)
     return result
 
 
@@ -429,6 +438,7 @@ def paper_data(subject, codes, with_journal, limit):
     if not subject.source_path:
         warnings.append("仅导入余额表，主体与年度由用户确认，未与序时簿核对。")
     if source.unmatched:
-        warnings.append(f"序时簿有 {len(source.unmatched)} 行未匹配，已单列复核，不纳入底稿。")
+        codes = "、".join(sorted({item.code for item in source.unmatched}))
+        warnings.append(f"序时簿有 {len(source.unmatched)} 行未匹配（{codes}），只列入差异清单，不纳入底稿与抽样。")
     return PaperData(rows, wanted, tuple(auxiliary), journal, tuple(checks), tuple(warnings),
                      subject.project_path, SOURCE_TABLES[:len(source.fingerprints)], source.fingerprints)

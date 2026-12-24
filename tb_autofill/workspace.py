@@ -611,10 +611,10 @@ def _show_journal(app, row, journal):
     from . import dxn
 
     limit = getattr(dxn, "JOURNAL_LIMIT", 2000)
-    app.journal_summary.set(f"{count} 笔" + (" · 已截取" if not complete else ""))
+    app.journal_summary.set(f"{count} 笔" + (" · 总体不完整" if not complete else ""))
     app.journal_status.set(
         f"只读副本；最多显示 {limit} 笔，当前 {count} 笔" +
-        ("，总体不完整，需缩小科目范围或分段核对。" if not complete else "。"))
+        ("，总体不完整，请检查导入差异或读取上限。" if not complete else "。"))
 
 
 def _build_report(app):
