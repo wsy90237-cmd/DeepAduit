@@ -28,6 +28,10 @@ class JournalScopeTests(unittest.TestCase):
                                      journals={"1001": JournalRows(), "1002": self.limited})
         book = load_workbook(self.root / result["files"][0], read_only=True)
         self.addCleanup(book.close)
+        catalog = load_workbook(result["summary"], read_only=True)
+        self.addCleanup(catalog.close)
+        listed = next(row for row in catalog.worksheets[0].values if row[8] == result["files"][0])
+        self.assertEqual(listed[7], len(book.sheetnames))
         for title in ("抽凭表", "货币资金截止性测试", "复核自检清单"):
             sheet = next(sheet for sheet in book if sheet.title.endswith(title))
             text = " ".join(str(cell) for row in sheet.values for cell in row if cell)

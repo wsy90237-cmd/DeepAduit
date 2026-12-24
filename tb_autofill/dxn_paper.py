@@ -1223,13 +1223,18 @@ def build_all(folder, *, subject_label, rows, resolve, papers=(), prepared_by=""
         materials = paper_materials.for_paper(index_no, name, enterprise=accounts[0].subject_id.startswith("excel-"))
         pending = paper_materials.pending(materials)
         total = totals(accounts, presentation_direction(paper, accounts))
+        saved = load_workbook(path, read_only=True, keep_links=False)
+        try:
+            sheet_count = len(saved.sheetnames)
+        finally:
+            saved.close()
         produced.append({
             "index_no": index_no, "name": name, "accounts": len(accounts),
             "ending": total["ending"], "period": total["period"],
             "is_pl": bool(getattr(accounts[0], "is_profit_loss", False))
             or index_no.startswith(("4-", "5-")),
             "programs": len(procedures), "pending": len(pending), "file": path.name,
-            "sheets": 7 + len(paper_sheets.for_category(_category_of(index_no, name))) + bool(evidence_rows),
+            "sheets": sheet_count,
         })
         for item in materials:
             if not item["ready"]:

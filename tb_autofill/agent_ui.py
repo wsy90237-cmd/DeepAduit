@@ -991,7 +991,7 @@ def _social_reply(text):
 def _annual_request(text):
     if re.search("不要|不做|先别|仅|只做|怎么|如何|为什么|能否|[?？]", text):
         return False
-    return bool(re.search(r"整套底稿|全套底稿|全部底稿|账表导入.*底稿生成|所有底稿|从账表.*到底稿|年度审计初稿|年度审计草稿", text))
+    return bool(re.search(r"(?:整套|一套|全套|全部|所有)(?:审计|年度|的)*底稿|账表导入.*底稿生成|从账表.*到底稿|年度审计初稿|年度审计草稿", text))
 
 
 def _annual_job(app):
