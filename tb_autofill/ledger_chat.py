@@ -275,7 +275,8 @@ def start(app, text, paths, outputs):
 
             def read(index):
                 subject = choices[index][0]
-                project = Path(subject.project_path)
+                # Windows 短路径与展开路径可能不同，沿用此次发现该主体的项目键。
+                project = next(path for path, items in projects.items() if subject in items)
                 agent_ui._live_status(app, "正在读取副本…")
 
                 def loaded(rows):

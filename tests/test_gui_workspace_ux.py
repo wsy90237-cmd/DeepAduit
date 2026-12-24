@@ -150,6 +150,15 @@ class WorkspaceUxTests(unittest.TestCase):
         self.assertFalse(app.agent_chat_turns)
         self.assertIsNone(app.agent_prompt_active)
 
+    def test_project_selection_preserves_discovered_key(self):
+        project, drafts, _ = self._chat_project()
+        key = project.parent / "alias" / ".." / project.name
+        with patch.object(dxn, "projects_at", return_value=[key]):
+            ledger_chat.drop(self.app, [project])
+            self.app.agent_question_submit("2025年")
+        self.assertEqual(self.app.loaded_subject, drafts[1])
+        self.assertEqual(self.app.projects, [key])
+
     def test_name_then_template_path_without_model(self):
         app = self.app
         project, drafts, read = self._chat_project()
