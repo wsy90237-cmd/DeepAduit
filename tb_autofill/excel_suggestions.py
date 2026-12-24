@@ -4,7 +4,7 @@ from collections import defaultdict
 import json
 
 from .ai import AIError
-from .excel_source import needs_review, valid_fingerprint
+from .excel_source import _ROOT_HINTS, needs_review, valid_fingerprint
 
 
 # 只发送词表命中的固定标签，绝不回传末级原文、辅助项目或凭证摘要。
@@ -15,8 +15,11 @@ _DETAIL_HINTS = {
     "房屋": ("固定资产", "投资性房地产"), "运输工具": ("固定资产",), "电子设备": ("固定资产",),
     "递延支出": ("长期待摊费用",), "应纳税暂时性差异": ("递延所得税负债",),
     "盈余公积": ("盈余公积",), "投资性房地产收益": ("其他综合收益",),
+    "长期股权投资减值准备": ("长期股权投资减值准备",),
 }
 _TAGS = (*_DETAIL_HINTS, "办公用品", "销售代理", "公允价值变动", "投资性房地产", "长期股权投资", "减值准备")
+_CUSTOM_TAGS = {"1401": "低值易耗品", "1491": "佣金", "4003": "投资性房地产收益",
+                "1512": "长期股权投资减值准备"}
 
 
 def build_request(source):
@@ -36,6 +39,10 @@ def build_request(source):
             hint = source.root_hint(code)
             if hint:
                 candidates.append(hint)
+            if hint.endswith("减值准备") or hint in ("累计折旧", "累计摊销", "坏账准备", "存货跌价准备"):
+                direction = "贷"
+            if code == "1512" and _CUSTOM_TAGS[code] in labels:
+                direction = "贷"
             for tag in sorted(labels):
                 for candidate in _DETAIL_HINTS.get(tag, ()):
                     if candidate not in candidates:
@@ -49,7 +56,7 @@ def build_request(source):
             '逐项返回 {"accounts":[{"code":"四位编码","name":"候选名称","direction":"借","profit":false}]}。'
             '编码与输入一一对应。fixed 为 true 时原名锁定，name 必须为空字符串。其他科目只能选该项 '
             'candidates 中的名称，无把握时 name 留空。direction 为借或贷，profit 为是否损益类的布尔值。'
-            '注意备抵科目的自然方向。不得添加其他字段。'
+            '方向和损益类别已在本地确定，请原样返回。不得添加其他字段。'
         ),
     }
 
@@ -61,12 +68,26 @@ def local_choices(source):
         if item["fixed"]:
             continue
         name = source.root_hint(code)
-        # 自定义编码仅在编码和明细同时支持时给本地建议，其余候选留给模型或用户判断。
-        for expected, tag in (("1401", "低值易耗品"), ("1491", "佣金"), ("4003", "投资性房地产收益")):
-            if code == expected and tag in item["tags"]:
-                name = _DETAIL_HINTS[tag][0]
+        tag = _CUSTOM_TAGS.get(code)
+        if tag in item["tags"]:
+            name = _DETAIL_HINTS[tag][0]
         choices[code] = (name, item["direction"], item["profit"])
     return choices
+
+
+def decisions(source, choices) -> list[str]:
+    """集中复核编码与原名冲突、缺乏依据或有多个候选的科目。"""
+    result = []
+    for item in build_request(source)["context"]["accounts"]:
+        code = item["code"]
+        name, side, profit = choices[code]
+        if item["fixed"]:
+            conflict = code in _ROOT_HINTS or name != source.names[code]
+        else:
+            conflict = item["candidates"] != [name]
+        if conflict or not name or (side, profit) != (item["direction"], item["profit"]):
+            result.append(code)
+    return result
 
 
 def _unique_fields(pairs):
@@ -81,7 +102,7 @@ def suggest(client, source, request):
     if request != build_request(source) or not valid_fingerprint(source.fingerprints, len(source.fingerprints)):
         raise AIError("来源或建议范围已变化，请重新预览。")
     pending = {item["code"]: item for item in request["context"]["accounts"]}
-    choices = source.suggestions()
+    choices = local_choices(source)
     if not pending:
         return choices
     response = client.paper_text(request)
@@ -98,7 +119,8 @@ def suggest(client, source, request):
                 raise ValueError
             if name != "" and name not in item["candidates"]:
                 raise ValueError
-            choices[code] = (source.names[code] if item["fixed"] else name, side, profit)
+            if name:
+                choices[code] = (name, item["direction"], item["profit"])
         if pending:
             raise ValueError
     except (KeyError, TypeError, ValueError, RecursionError):

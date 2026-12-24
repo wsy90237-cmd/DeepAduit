@@ -42,6 +42,30 @@ class BatchImportTests(unittest.TestCase):
         return next(w for w in self.app.winfo_children() if isinstance(w, excel_ui.Review))
 
     @patch.object(excel_ui.ai.DeepSeekClient, "from_store")
+    def test_annual_preview_once_and_resume_after_exceptions(self, factory):
+        app = self.app
+        app.annual_requested = True
+        client = factory.return_value
+        client.base_url, client.model = "https://service.invalid", "合成模型"
+        client.paper_text.return_value = {"answer": json.dumps({"accounts": [
+            dict(code=k, name=v, direction="借", profit=False)
+            for k, v in [("1122", "应收账款"), ("1491", "合同取得成本")]]})}
+        def activate(app, source, subject, rows):
+            app.loaded_subject = subject
+        with patch.object(ledger_chat, "_ask") as ask, patch.object(excel_ui, "activate", activate), \
+                patch.object(ledger_chat.agent_ui, "_annual_job") as job:
+            ledger_chat._confirm_excel(app, self.source, "", None)
+            client.paper_text.assert_not_called()
+            for field in (client.base_url, "通用标签", "候选条数", "6 轮"):
+                self.assertIn(field, ask.call_args.args[1])
+            ask.call_args.args[-1]("智能核查并生成")
+            client.paper_text.assert_called_once()
+            job.assert_not_called()
+            self.dialog().confirm()
+            job.assert_called_once_with(app, authorized=True, approved_client=client)
+            ask.assert_called_once()
+
+    @patch.object(excel_ui.ai.DeepSeekClient, "from_store")
     @patch.object(excel_ui.dialogs, "askyesno", return_value=True)
     def test_model_preview_before_request_and_one_approval_resumes_task(self, preview, factory):
         client = factory.return_value

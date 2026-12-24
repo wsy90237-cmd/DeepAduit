@@ -36,6 +36,61 @@ def start_import(app):
                lambda: excel_source.preview(balance, journal), lambda source: review_pair(app, source))
 
 
+def annual_pair(app, source, template, loaded):
+    """一次预览两阶段的范围。只有本次任务可复用同一个客户端。"""
+    from . import agent_ui, ledger_chat
+
+    revision = app._context_revision
+    request = excel_suggestions.build_request(source)
+    count = len(request["context"]["accounts"])
+    files = "、".join(Path(item[0]).name for item in source.fingerprints)
+    note = (f"{source.company} · {source.year} 年度\n{files}\n"
+            f"我会匹配科目，核对 {len(source.entries)} 条分录，另存账面 TB 和分项目底稿，再回读复核。"
+            "仅在有冲突、缺少依据或需排除分录时集中请你判断。")
+    if template:
+        note += f"另填「{Path(template).name}」副本的空白账面字段。"
+    client = None
+    if app.store and app.store.data.get("ai_enabled"):
+        try:
+            client = ai.DeepSeekClient.from_store(app.store)
+        except (ai.AIError, settings.SettingsError):
+            note += "模型连接不可用。"
+    options = ["本地生成"]
+    if client:
+        options.insert(0, "智能核查并生成")
+        note += (f"\n{client.base_url} · {client.model}\n"
+                 f"发送 {count} 个待核编码、通用标签、候选名、方向、原名锁定及损益类别。"
+                 + agent_ui._CHECK_SCOPE + "公司、文件路径、金额、凭证原文留在本机。")
+
+    def start(reply):
+        if reply not in options or revision != app._context_revision:
+            return ledger_chat._error(app, "本次未授权或项目已变化，请重新发起。")
+        chosen = client if reply == "智能核查并生成" else None
+
+        def ready(choices, origin):
+            if revision != app._context_revision:
+                return ledger_chat._error(app, "项目已变化，请重新发起。")
+
+            def resume(result):
+                loaded(result, authorized=True, client=chosen)
+
+            if source.unmatched or excel_suggestions.decisions(source, choices):
+                return Review(app, source, on_loaded=resume, choices=choices, batch=origin, annual=True)
+            app._async("正在核验来源…", lambda: source.confirm(choices), resume,
+                       on_error=lambda exc: ledger_chat._error(app, exc))
+
+        def fallback(_):
+            ledger_chat._say(app, "模型匹配未通过，已用本地规则生成科目建议。")
+            ready(excel_suggestions.local_choices(source), "本地建议")
+
+        if chosen and count:
+            return app._async("正在核对科目建议…", lambda: excel_suggestions.suggest(chosen, source, request),
+                              lambda choices: ready(choices, "模型辅助匹配"), on_error=fallback)
+        ready(excel_suggestions.local_choices(source), "本地建议")
+
+    ledger_chat._ask(app, note, options, start)
+
+
 def review_pair(app, source, on_loaded=None):
     """只在确认后发送待核科目的通用特征。AI 不可用时保留本地汇总。"""
     request = excel_suggestions.build_request(source)
@@ -79,7 +134,7 @@ def reopen(app):
 
 
 class Review(tk.Toplevel):
-    def __init__(self, app, source, existing=None, on_loaded=None, *, choices=None, batch=""):
+    def __init__(self, app, source, existing=None, on_loaded=None, *, choices=None, batch="", annual=False):
         super().__init__(app)
         self.withdraw()
         self.app = app
@@ -113,6 +168,8 @@ class Review(tk.Toplevel):
         suggestions = json.loads(existing.root_settings) if existing else choices or source.suggestions()
         pending = {code for code, (name, _, _) in suggestions.items()
                    if code not in source.names or excel_source.needs_review(code, name)}
+        if annual:
+            pending = set(excel_suggestions.decisions(source, suggestions))
         tabs.add(host, text=f"一级科目 · {len(suggestions)}" + (f"（请核对 {len(pending)}）" if pending else ""))
         body = host.body
         body.columnconfigure(0, weight=0)
@@ -185,6 +242,9 @@ class Review(tk.Toplevel):
                     codes += f" 等 {len(counts)} 个科目"
                 summary += (f"\n{codes} 的借贷发生额各自抵消。仅保留在差异清单，不计入 TB 或抽凭。")
                 action = f"排除 {len(source.unmatched)} 条并确认导入"
+            if annual:
+                action = "按上述范围生成草稿"
+                summary = summary.replace("待核设置后，按末级汇总", "待判断科目后，自动生成并复核")
             warning = tk.Label(self, text=summary, bg=theme.WARN_SOFT, fg=theme.WARN, justify="left",
                                anchor="w", padx=10, pady=6)
             warning.grid(row=4, column=0, sticky="ew", pady=(8, 6))

@@ -424,7 +424,7 @@ def _confirm_excel(app, source, period, template, choices=None, approved=()):
     choices = choices or source.suggestions()
 
     annual = getattr(app, "annual_requested", False) is True
-    def loaded(result):
+    def loaded(result, *, authorized=False, client=None):
         excel_ui.activate(app, source, *result)
         app.annual_requested = False
         if annual and app.loaded_subject.source_path:
@@ -432,9 +432,11 @@ def _confirm_excel(app, source, period, template, choices=None, approved=()):
                 app.template_var.set(str(template))
             if period:
                 app.period_var.set(period)
-            return agent_ui._annual_job(app)
+            return agent_ui._annual_job(app, authorized=authorized, approved_client=client)
         _match(app, template, period)
 
+    if annual and not approved and len(source.fingerprints) == 2:
+        return excel_ui.annual_pair(app, source, template, loaded)
     missing = [code for code, (name, _, _) in choices.items() if not name]
     pending = [code for code, (name, _, _) in choices.items() if code not in approved
                and (code not in source.names or excel_source.needs_review(code, name))]

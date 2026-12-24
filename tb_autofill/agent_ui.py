@@ -989,12 +989,16 @@ def _social_reply(text):
 
 
 def _annual_request(text):
-    if re.search("不要|不做|先别|仅|只做|怎么|如何|为什么|能否|[?？]", text):
+    if re.search("不要|不做|不用|先别|别做|别生成|别出|暂缓|取消|停止|仅|只做|怎么|如何|为什么|能否|[?？]", text):
         return False
-    return bool(re.search(r"(?:整套|一套|全套|全部|所有)(?:审计|年度|的)*底稿|账表导入.*底稿生成|从账表.*到底稿|年度审计初稿|年度审计草稿", text))
+    return bool(re.search(r"(?:整套|一套|全套|全部|所有)(?:审计|年度|的)*底稿|账表导入.*底稿生成|从账表.*到底稿|年度审计初稿|年度审计草稿|(?:生成|编制|做出|出具|完成)(?:全年|年度)(?:审计)?底稿|从导入.*到底稿", text))
 
 
-def _annual_job(app):
+_CHECK_SCOPE = ("按报表索引发送分录总数、12 月及负数条数，返回检查动作和候选条数。"
+                "最多检查 5 项，每项最多 3 条，含复核最多 6 轮。")
+
+
+def _annual_job(app, *, authorized=False, approved_client=None):
     from . import audit_job, excel_source, ledger_chat
     subject = app.loaded_subject
     if app.busy or app.agent_running or app.agent_prompt_active is not None:
@@ -1007,8 +1011,8 @@ def _annual_job(app):
         folder = agent_tools.fallback_output_dir(snapshot) / datetime.now().strftime("年度草稿-%Y%m%d-%H%M%S")
     except (ValueError, OSError) as exc:
         return ledger_chat._error(app, exc)
-    client = None
-    if app.store and app.store.has_key and app.store.data.get("ai_enabled"):
+    client = approved_client
+    if not authorized and app.store and app.store.has_key and app.store.data.get("ai_enabled"):
         try:
             client = ai.DeepSeekClient.from_store(app.store)
         except (ai.AIError, settings.SettingsError) as exc:
@@ -1022,7 +1026,7 @@ def _annual_job(app):
     options = ["本地生成"]
     if client:
         note += (f"\n可交给 {client.base_url} · {client.model} 选择优先核查项目。"
-                 "仅发报表索引和分录总数、12 月条数、负数条数。金额和凭证原文留在本机。")
+                 "" + _CHECK_SCOPE + "金额和凭证原文留在本机。")
         options.insert(0, "智能核查并生成")
 
     def done(result):
@@ -1054,6 +1058,9 @@ def _annual_job(app):
                 progress=lambda message: app._post(lambda: _live_status(app, message)))
         app._async("核对账表并编制年度草稿…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
 
+    if authorized:
+        ledger_chat._say(app, f"准备生成 {len(projects)} 册底稿和账面 TB，完成后自动回读。\n{folder}")
+        return approved(options[0])
     ledger_chat._ask(app, note, options, approved)
 
 
@@ -1088,6 +1095,10 @@ def _send(app):
         clean, paths, outputs = agent_paths.split_paths(text)
         if not paths and not outputs and "桌面" not in clean and "鼎信诺" not in clean:
             return _annual_job(app)
+        if not paths and not outputs and "桌面" in clean and "鼎信诺" not in clean:
+            return ledger_chat.start(app, clean + " 余额表", paths, outputs)
+        if paths and not outputs and all(p.suffix.lower() in {".xls", ".xlsx", ".xlsm"} for p in paths):
+            return ledger_chat.start(app, clean, paths, outputs)
     if app.loaded_subject and (query := ledger_chat.balance_query(text)):
         return ledger_chat.answer_balance(app, query)
     if ledger_chat.report_reply(app, text):
