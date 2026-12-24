@@ -778,6 +778,9 @@ def _ledger_buttons(app, bar):
     from . import ledger_chat
     theme.Action(bar, "查看账套", lambda: workspace.navigate(app, "papers"),
                  icon="papers").pack(side="left", padx=4)
+    from .excel_source import ExcelSubject
+    if isinstance(app.loaded_subject, ExcelSubject) and app.loaded_subject.source_path:
+        theme.Action(bar, "生成年度草稿", lambda: _annual_job(app), icon="notes").pack(side="left", padx=4)
     if app.scan is None:
         theme.Action(bar, "添加 TB 模板", lambda: ledger_chat.browse(app),
                      icon="plus").pack(side="left", padx=4)
@@ -789,7 +792,7 @@ def _ledger_buttons(app, bar):
 def _refresh_shortcuts(app):
     from . import ledger_chat
     loaded = bool(app.loaded_subject and app.rows)
-    state = loaded, app.scan is not None
+    state = loaded, app.scan is not None, getattr(app.loaded_subject, "source_path", "")
     if getattr(app, "agent_shortcut_state", None) == state:
         return
     bar = app.agent_shortcuts
@@ -979,10 +982,79 @@ def _social_reply(text):
         return "你好。今天想先核对哪一项？"
     if re.fullmatch(r"(?:请问)?你(?:这个|的)?(?:能力怎么样|有什么能力|能做什么|会什么|可以做什么|能干什么|能帮我做什么)[呀呢啊]?", phrase):
         return ("我能在本机读取鼎信诺账套或 Excel，核对余额表和序时簿，自动匹配报表项目。\n"
-                "有 TB 模板也可以一起拖进来。我会匹配账面数，碰到不确定的地方再问你。")
+                "拖入余额表和序时簿后，告诉我「生成全套底稿」，我会准备账面 TB、底稿和优先核查的凭证清单。")
     if re.fullmatch(r"(?:谢谢|多谢|感谢)(?:你|啦|了)?|thanks|thank you", phrase):
         return "不客气。"
     return ""
+
+
+def _annual_request(text):
+    if re.search("不要|不做|先别|仅|只做|怎么|如何|为什么|能否|[?？]", text):
+        return False
+    return bool(re.search(r"整套底稿|全套底稿|全部底稿|账表导入.*底稿生成|所有底稿|从账表.*到底稿|年度审计初稿|年度审计草稿", text))
+
+
+def _annual_job(app):
+    from . import audit_job, excel_source, ledger_chat
+    subject = app.loaded_subject
+    if app.busy or app.agent_running or app.agent_prompt_active is not None:
+        return
+    if not isinstance(subject, excel_source.ExcelSubject) or not subject.source_path:
+        return ledger_chat._say(app, "要批量编制年度草稿，请提供全年余额表和同一主体的凭证序时簿。")
+    try:
+        snapshot = _snapshot(app)
+        projects, gaps = audit_job.plan(snapshot.rows, snapshot.paper_library or audit_index.bundled())
+        folder = agent_tools.fallback_output_dir(snapshot) / datetime.now().strftime("年度草稿-%Y%m%d-%H%M%S")
+    except (ValueError, OSError) as exc:
+        return ledger_chat._error(app, exc)
+    client = None
+    if app.store and app.store.has_key and app.store.data.get("ai_enabled"):
+        try:
+            client = ai.DeepSeekClient.from_store(app.store)
+        except (ai.AIError, settings.SettingsError) as exc:
+            ledger_chat._say(app, f"模型连接不可用，保留本地核查。{exc}")
+    note = (f"我会核对 {subject.year} 年账表，生成账面 TB 和 {len(projects)} 册底稿，"
+            f"回读复核并列出待补事项。\n另存到 {folder}")
+    if snapshot.template_path:
+        note += f"\n另填「{Path(snapshot.template_path).name}」副本，仅填已匹配的空白账面字段。"
+    if gaps:
+        note += "\n" + "\n".join(gaps[:4])
+    options = ["本地生成"]
+    if client:
+        note += (f"\n可交给 {client.base_url} · {client.model} 选择优先核查项目。"
+                 "仅发报表索引和分录总数、12 月条数、负数条数。金额和凭证原文留在本机。")
+        options.insert(0, "智能核查并生成")
+
+    def done(result):
+        dest, count, pending = result
+        items = app.agent_project_artifacts.setdefault(subject, {})
+        for path in sorted(dest.iterdir()):
+            kind = {"账面TB.xlsx": "tb", "交付说明.txt": "交付说明", "账表核对清单.html": "核对清单",
+                    "模板复核.csv": "tb_pending", "00 底稿总目录与待补资料.xlsx": "总目录"}.get(path.name, "workpaper")
+            items[str(path)] = dict(path=str(path), name=path.name, kind=kind)
+        _show_artifacts(app)
+        app.agent_artifacts.selection_set(str(dest / "交付说明.txt"))
+        _live_status(app)
+        app.agent_state_var.set("草稿已生成 · 待复核")
+        app._audit("annual_drafts", papers=count, gaps=len(pending))
+        _append_message(app, "agent", f"已核对账面 TB，生成 **{count} 册底稿草稿**。"
+                        "优先核查的凭证行见交付说明。\n" + "\n".join(pending[:5]) + f"\n{dest}")
+        _show_delivery(app, len(list(dest.iterdir())))
+
+    def approved(reply):
+        if reply not in options:
+            return ledger_chat._say(app, "没有启动批量生成。")
+        if snapshot.revision() != _current_fingerprint(app):
+            return ledger_chat._error(app, "项目或模板已变化，请重新发起。")
+        chosen = client if reply == "智能核查并生成" else None
+        app._audit("annual_drafts_approved", papers=len(projects), model=bool(chosen))
+        def work():
+            return audit_job.run(snapshot, folder, client=chosen,
+                current=lambda: app._context_revision == snapshot.app_revision and app.loaded_subject == subject,
+                progress=lambda message: app._post(lambda: _live_status(app, message)))
+        app._async("核对账表并编制年度草稿…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
+
+    ledger_chat._ask(app, note, options, approved)
 
 
 def _send(app):
@@ -1012,6 +1084,10 @@ def _send(app):
     from . import ledger_chat
     if getattr(app, "ledger_pending", None) and text in {"继续", "继续匹配", "接着来"}:
         return ledger_chat.resume(app)
+    if _annual_request(text):
+        clean, paths, outputs = agent_paths.split_paths(text)
+        if not paths and not outputs and "桌面" not in clean and "鼎信诺" not in clean:
+            return _annual_job(app)
     if app.loaded_subject and (query := ledger_chat.balance_query(text)):
         return ledger_chat.answer_balance(app, query)
     if ledger_chat.report_reply(app, text):
@@ -1413,6 +1489,7 @@ def _refresh_send_preview(app, subject):
     from . import ledger_chat
     if (getattr(app, "local_question", False)
             or getattr(app, "ledger_pending", None) and draft in {"继续", "继续匹配", "接着来"}
+            or _annual_request(draft)
             or ledger_chat.report_reply(app, draft)
             or subject and ledger_chat.balance_query(draft)
             or ledger_chat.request(draft, bool(subject and getattr(app, "rows", None)))):

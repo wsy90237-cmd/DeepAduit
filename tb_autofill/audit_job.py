@@ -1,0 +1,187 @@
+"""从同一企业账表快照交付账面 TB、底稿和未决事项。"""
+from datetime import datetime
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+from . import ai, sampling, agent_tools, audit_index, dxn_paper, excel_source, fields, matching, paper_pack, trial_balance, workbook
+from .models import ledger_digest, require_writable
+
+
+def plan(rows, library):
+    projects, unknown = agent_tools.report_projects(rows, library, limit=None)
+    covered = {a["code"] for item in projects for a in item.get("accounts", ())}
+    gaps = []
+    for item in unknown:
+        code = item["code"]
+        children = {row.code for row in rows if row.level == 2 and row.code.startswith(code + ".")}
+        if children and children <= covered:
+            continue
+        gaps.append(f"{code} {item['name']}：未确定报表项目，保留在账面 TB，暂不出册。")
+    gaps.extend(f"{item['name']}：{item['error']}" for item in projects if "error" in item)
+    return [audit_index.find(library, item["index_no"]) for item in projects if "error" not in item], gaps
+
+
+def _template(snapshot, folder, gaps):
+    scan = fields.scan_template(snapshot.template_path, periods=snapshot.periods, unit=snapshot.unit)
+    if scan.digest != snapshot.template_digest:
+        raise ValueError("模板已变化，请重新核对。")
+    workbook.validate_source_context(scan, (), snapshot.rows)
+    issues = workbook.template_context_issues(scan, snapshot.subject.name)
+    if issues or any("未识别到金额单位" in w for w in scan.warnings):
+        gaps.extend(issues or ["模板单位不明确，请确认后再填列。"])
+        return
+    results = matching.match_fields(scan.fields, snapshot.rows)
+    matching.select_tb_writes(results)
+    matching.validate_claims(results)
+    for item in results:
+        if item.overwrite or item.target.basis != "book":
+            item.selected = item.overwrite = False
+    pending = [item for item in results if matching.tb_review_item(item, snapshot.rows)]
+    if pending:
+        gaps.append(f"用户模板有 {len(pending)} 项待核，已有值、审定数和公式保持原样。")
+    workbook.export_report(folder / "模板复核.csv", results, subject=snapshot.subject_label, unit=scan.unit,
+                           warnings=scan.warnings)
+    if any(item.selected for item in results):
+        output = folder / ("已填模板" + scan.path.suffix)
+        workbook.write_results(scan, results, output, rows=snapshot.rows, source_subject=snapshot.subject)
+        for sheet, _, _, title, _, diff in workbook.tb_balance_checks(output, scan):
+            if diff is None or workbook.tb_has_gap(diff):
+                gaps.append(f"用户模板 {sheet} {title}：" + ("未核验" if diff is None else f"差额 {diff:,.2f} 元"))
+    else:
+        gaps.append("用户模板无可安全写入的空白字段，已保留复核清单。")
+
+
+def _investigate(source, projects, rows, library, client):
+    """模型只选检查项目和方法，行号、金额、命中结果均来自本地。"""
+    grouped = {}
+    for paper in projects:
+        accounts = dxn_paper.group_accounts(rows, paper, lambda c, n: audit_index.resolve(c, n, library)[0])
+        groups = excel_source.journals(source, [r.code for r in accounts], len(source.entries))
+        items = [line for group in groups.values() for line in group if not sampling.is_profit_closing(line)]
+        if items:
+            grouped[paper.index_no] = items
+    facts = [{"index": key, "lines": len(items), "december": sum(i.month == 12 for i in items),
+              "negative": sum(i.debit < 0 or i.credit < 0 for i in items)} for key, items in grouped.items()]
+    names = {paper.index_no: paper.name for paper in projects}
+    actions = {"cutoff": "截止测试", "negative": "红字核查", "sample": "凭证抽查"}
+    tasks = []
+    method = "本地规则"
+    if client and facts:
+        schema = {"type": "function", "function": {"name": "inspect_entries",
+            "description": "选择项目，执行本地凭证检查。可调用多次。",
+            "parameters": {"type": "object", "properties": {
+                "index": {"type": "string", "enum": list(grouped)},
+                "check": {"type": "string", "enum": list(actions)}},
+                "required": ["index", "check"], "additionalProperties": False}}}
+        try:
+            reply = client.chat_tools([
+                {"role": "system", "content": "按各项目全年分录数、十二月条数及负数条数选择最多五项优先核查。只调用工具，红字优先查负数，年末集中优先查截止。"},
+                {"role": "user", "content": json.dumps(facts)}], [schema])
+            for call in reply["tool_calls"][:5]:
+                args = call["arguments"]
+                key = (args.get("index"), args.get("check"))
+                if (call["name"] == "inspect_entries" and set(args) == {"index", "check"}
+                        and all(isinstance(v, str) for v in key) and key[0] in grouped
+                        and key[1] in actions and key not in tasks):
+                    tasks.append(key)
+            method = "模型选项，本地执行" if tasks else "模型未给出有效选项，改用本地规则"
+        except ai.AIError:
+            method = "模型不可用，改用本地规则"
+    if not tasks:
+        for metric, action in (("negative", "negative"), ("december", "cutoff"), ("lines", "sample")):
+            ranked = sorted(facts, key=lambda f: -f[metric])
+            tasks.extend((f["index"], action) for f in ranked[:2] if f[metric])
+    notes = [f"优先核查 · {method} · 已剔除明确的损益结转，候选需查原件"]
+    for index, action in tasks:
+        lines = grouped[index]
+        if action == "cutoff":
+            picked = [item for item, _ in sampling.cutoff(lines, source.year, 12, limit=3)]
+        elif action == "negative":
+            picked = sorted((i for i in lines if i.debit < 0 or i.credit < 0), key=lambda i: -i.amount)[:3]
+        else:
+            picked = sorted(lines, key=lambda i: -i.amount)[:3]
+        refs = "、".join(f"第{i.line}行（{i.date} {i.voucher}）" for i in picked)
+        notes.append(f"{index} {names[index]} · {actions[action]} · {refs or '已读范围内未命中'}")
+    return notes
+
+
+def run(snapshot, destination, *, progress=lambda text: None, current=lambda: True, provisional=False, client=None):
+    subject, rows = snapshot.subject, snapshot.rows
+    if not isinstance(subject, excel_source.ExcelSubject) or not subject.source_path:
+        raise ValueError("请同时提供全年科目余额表和凭证序时簿。")
+    source = excel_source.reload_source(subject)
+    if ledger_digest(source.ledger(subject)) != ledger_digest(rows):
+        raise ValueError("科目余额与当前版本不一致，请重新读取。")
+    library = snapshot.paper_library or audit_index.bundled()
+    projects, gaps = plan(rows, library)
+    if source.unmatched:
+        gaps.append(f"余额表未列示 {len(source.unmatched)} 条抵消分录，未纳入抽样。见账表核对清单。")
+    if provisional:
+        gaps.append("试跑使用建议一级名称与方向，尚未经人工确认。未列示分录仅在本次试跑排除。")
+    destination = Path(destination).absolute()
+    if destination.exists():
+        raise FileExistsError("已有同名交付文件夹，请另选位置。")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    require_writable(destination.parent)
+
+    def check():
+        if not current():
+            raise ValueError("项目已切换或任务已停止，本次未交付。")
+        excel_source.verify(subject)
+        if snapshot.template_path and fields.file_digest(snapshot.template_path) != snapshot.template_digest:
+            raise ValueError("模板在运行期间已变化，请重新核对。")
+
+    with TemporaryDirectory(dir=destination.parent, prefix=".audit-") as temp:
+        folder = Path(temp) / "draft"
+        folder.mkdir()
+        check()
+        progress("逐户核对发生额，重算期初、发生额和期末借贷合计")
+        tb = trial_balance.generate(folder / "账面TB.xlsx", subject, rows)
+        digest = fields.file_digest(tb)
+        source.export_review(folder / "账表核对清单.html")
+        if snapshot.template_path:
+            progress("核对用户模板并另存可填字段")
+            try:
+                _template(snapshot, folder, gaps)
+            except (ValueError, OSError) as exc:
+                gaps.append(f"模板副本未完成：{exc}")
+        check()
+        progress("按分录分布选择优先检查，定位原始凭证行")
+        checks = _investigate(source, projects, rows, library, client)
+        check()
+        count = 0
+
+        def data_for(paper, accounts):
+            nonlocal count
+            count += 1
+            if not current():
+                raise ValueError("任务已停止。")
+            progress(f"正在编制 {count}/{len(projects)} · {paper.name}")
+            data = excel_source.paper_data(subject, [a.code for a in accounts], True, len(source.entries))
+            if any(a.is_profit_loss and a.period_amount is None for a in accounts):
+                gaps.append(f"{paper.name}：无法独立核实本期损益，保留空缺。")
+            return data
+
+        label = subject.name + ("（试跑草稿，科目归属待核）" if provisional else "")
+        result = dxn_paper.build_all(folder, subject_label=f"{label} / {subject.year}-12", rows=rows,
+            resolve=lambda c, n: audit_index.resolve(c, n, library)[0], papers=projects,
+            prepared_by=snapshot.prepared_by, reviewed_by=snapshot.reviewed_by,
+            when=datetime.now().strftime("%Y-%m-%d"), procedures_for=paper_pack.procedures, data_for=data_for)
+        progress("回读交付文件，复核底稿目录与来源版本")
+        if result["papers"] != len(projects) or fields.file_digest(tb) != digest:
+            raise ValueError("实际出册数量或 TB 版本与本次任务不符。")
+        for path in folder.glob("*.xls*"):
+            with ZipFile(path) as book:
+                if book.testzip() or "xl/workbook.xml" not in book.namelist():
+                    raise ValueError(f"{path.name} 校验失败。")
+        summary = [snapshot.subject_label, f"账面 TB 已核对，生成 {count} 册底稿草稿。",
+                   "账面 TB 按一级科目净额列示，调整、审定及证据结论需独立复核。",
+                   "本期损益只在能识别整张结转损益凭证时计算，上期发生额未提供。",
+                   f"账面 TB SHA-256  {digest}", "", "待核事项", *gaps, "", *checks, "",
+                   "来源文件", *(f"{Path(path).name}  {sha}" for path, _, _, sha in source.fingerprints)]
+        (folder / "交付说明.txt").write_text("\n".join(summary), encoding="utf-8-sig")
+        check()
+        folder.rename(destination)
+    return destination, count, gaps

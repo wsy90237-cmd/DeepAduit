@@ -1039,7 +1039,7 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
         "accounts": grouped, "presentation_direction": direction, "is_pl": is_pl,
         "auxiliary": auxiliary,
         "auxiliary_checks": tuple(paper_data.auxiliary_checks) if paper_data is not None and not is_pl else (),
-        "source": "金额来源：本机账套（" + ("独立发生额" if is_pl else "科目余额") + ("、已选客商辅助核算" if auxiliary else "") + "）",
+        "source": "金额来源：本机账套（" + (("序时簿结转核对，缺失留空" if rows[0].subject_id.startswith("excel-") else "独立发生额") if is_pl else "科目余额") + ("、已选客商辅助核算" if auxiliary else "") + "）",
         "audit_notes": notes,
         "procedure_notes": narrative.get("procedure_notes") or [],
         "disclosure_notes": narrative.get("disclosure_notes") or [],
@@ -1187,7 +1187,7 @@ SUMMARY_NAME = "00 底稿总目录与待补资料.xlsx"
 
 
 def build_all(folder, *, subject_label, rows, resolve, papers=(), prepared_by="", reviewed_by="",
-              when="", procedures_for=None, journals=None, sampler=None, evidence_for=None):
+              when="", procedures_for=None, journals=None, sampler=None, evidence_for=None, data_for=None):
     """按报表项目批量生成整套底稿，并输出总目录与待补资料汇总。
 
     只为本次账套里真实存在的科目出册；空科目跳过，避免生成大量空表。
@@ -1214,7 +1214,10 @@ def build_all(folder, *, subject_label, rows, resolve, papers=(), prepared_by=""
             scoped = JournalRows((row for part in parts if part is not None for row in part),
                                  complete=all(part is not None and getattr(part, "complete", True) for part in parts))
         evidence_rows = evidence_for(index_no) if evidence_for else ()
-        build(path, paper=paper, subject_label=subject_label, rows=rows, resolve=resolve,
+        data = data_for(paper, accounts) if data_for else None
+        if data is not None:
+            scoped = data.journal
+        build(path, paper=paper, subject_label=subject_label, rows=rows, resolve=resolve, paper_data=data,
               prepared_by=prepared_by, reviewed_by=reviewed_by, when=when, procedures=procedures,
               accounts=accounts, journal=scoped, sampler=sampler, evidence_rows=evidence_rows)
         materials = paper_materials.for_paper(index_no, name, enterprise=accounts[0].subject_id.startswith("excel-"))

@@ -1,11 +1,12 @@
 """工作台的企业 Excel 入口。预览不会更换当前账套。"""
 
+from collections import Counter
 import json
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from . import dialogs, excel_source, layout, theme
+from . import ai, dialogs, excel_source, excel_suggestions, layout, settings, theme
 
 
 def _details(panel, headings, widths):
@@ -32,7 +33,42 @@ def start_import(app):
     if not journal:
         return
     app._async("正在本地核对余额表、辅助核算和凭证…",
-               lambda: excel_source.preview(balance, journal), lambda source: Review(app, source))
+               lambda: excel_source.preview(balance, journal), lambda source: review_pair(app, source))
+
+
+def review_pair(app, source, on_loaded=None):
+    """只在确认后发送待核科目的通用特征。AI 不可用时保留本地汇总。"""
+    request = excel_suggestions.build_request(source)
+    accounts = request["context"]["accounts"]
+    if not accounts and not source.unmatched:
+        return Review(app, source, on_loaded=on_loaded)
+    revision = app._context_revision
+
+    def show(choices, origin):
+        if app._context_revision == revision:
+            Review(app, source, on_loaded=on_loaded, choices=choices, batch=origin)
+
+    def local(reason="本地建议"):
+        show(excel_suggestions.local_choices(source), reason)
+
+    if not accounts or not app.store or not app.store.data.get("ai_enabled"):
+        return local()
+    try:
+        client = ai.DeepSeekClient.from_store(app.store)
+    except (ai.AIError, settings.SettingsError):
+        return local("模型连接不可用，已采用本地建议")
+    send = dialogs.askyesno("智能核对一级科目", f"发送至 {client.base_url} · {client.model}\n\n"
+                            f"待核的 {len(accounts)} 个一级编码、通用标签、候选名称、原名锁定状态、方向和损益类别。"
+                            "不发送公司、文件名、金额、明细原文、辅助项目或凭证。\n\n"
+                            "是否发送并生成整批建议？选「否」仅在本机匹配。", parent=app)
+    if app._context_revision != revision:
+        return
+    if not send:
+        return local()
+    app._async("正在核对一级科目名称、方向和类别…",
+               lambda: excel_suggestions.suggest(client, source, request),
+               lambda choices: show(choices, "模型建议"),
+               on_error=lambda _: local("模型建议未采用，已切换本地建议"))
 
 
 def reopen(app):
@@ -43,12 +79,13 @@ def reopen(app):
 
 
 class Review(tk.Toplevel):
-    def __init__(self, app, source, existing=None, on_loaded=None, *, choices=None):
+    def __init__(self, app, source, existing=None, on_loaded=None, *, choices=None, batch=""):
         super().__init__(app)
         self.withdraw()
         self.app = app
         self.revision = app._context_revision
         self.source = source
+        self.batch = batch
         self.on_loaded = on_loaded
         self.transient(app)
         self.title("导入企业 Excel · 确认账套")
@@ -104,7 +141,7 @@ class Review(tk.Toplevel):
                     row=index, column=col, padx=5)
             example = next(label for key, (label, _) in source.accounts.items() if key[:4] == code)
             hint = source.root_hint(code) if code not in source.names else ""
-            detail = f"待核建议：{hint}\n{example}" if hint else example
+            detail = f"编码参考：{hint}\n{example}" if hint else example
             tk.Label(body, text=detail, bg=theme.SURFACE, fg=theme.MUTED, width=20, anchor="w", justify="left").grid(
                 row=index, column=4, padx=8)
         if count:
@@ -120,7 +157,7 @@ class Review(tk.Toplevel):
         if source.unmatched:
             self.unmatched_panel = panel = tk.Frame(tabs, bg=theme.SURFACE, padx=12, pady=10)
             tabs.add(panel, text=f"未匹配分录 · {len(source.unmatched)}")
-            tk.Label(panel, text="余额表未列示以下科目，借贷发生额分别抵消。逐笔确认后仅保留在差异清单，不计入 TB 或抽凭。",
+            tk.Label(panel, text="余额表未列示以下科目，借贷发生额分别抵消。确认后仅保留在差异清单，不计入 TB 或抽凭。",
                      bg=theme.SURFACE, fg=theme.WARN, wraplength=500, justify="left").pack(anchor="w", pady=(0, 8))
             bar = tk.Frame(panel, bg=theme.SURFACE)
             bar.pack(side="bottom", fill="x", pady=(8, 0))
@@ -135,14 +172,30 @@ class Review(tk.Toplevel):
                 tree.insert("", "end", iid=item.line, values=("待核", item.line, item.date, item.voucher, item.code,
                             f"{item.debit:,.2f}", f"{item.credit:,.2f}", source.names[item.code], item.summary))
             self._next_line()
-            if choices and all(name for name, _, _ in choices.values()):
+            if not pending or (choices and not batch and all(name for name, _, _ in choices.values())):
                 tabs.select(panel)
-        ttk.Checkbutton(self, variable=self.accept_scope,
+        action = "确认导入"
+        if batch:
+            action = "确认整批并导入"
+            summary = f"{batch} · 确认主体、年度和 {len(pending)} 项待核设置后，按末级汇总。可直接修改上表。"
+            if source.unmatched:
+                counts = Counter(item.code for item in source.unmatched)
+                codes = "、".join(f"{code}（{n} 条）" for code, n in counts.most_common(5))
+                if len(counts) > 5:
+                    codes += f" 等 {len(counts)} 个科目"
+                summary += (f"\n{codes} 的借贷发生额各自抵消。仅保留在差异清单，不计入 TB 或抽凭。")
+                action = f"排除 {len(source.unmatched)} 条并确认导入"
+            warning = tk.Label(self, text=summary, bg=theme.WARN_SOFT, fg=theme.WARN, justify="left",
+                               anchor="w", padx=10, pady=6)
+            warning.grid(row=4, column=0, sticky="ew", pady=(8, 6))
+            theme.wrap_to_parent(warning, padding=74)
+        else:
+            ttk.Checkbutton(self, variable=self.accept_scope,
                             text="已核对主体、年度、方向和类别，允许按末级汇总上级。").grid(
-                            row=4, column=0, sticky="w", pady=(12, 8))
+                                row=4, column=0, sticky="w", pady=(12, 8))
         actions = tk.Frame(self, bg=theme.PAPER)
         actions.grid(row=5, column=0, sticky="ew")
-        ttk.Button(actions, text="确认导入", style="Accent.TButton", command=self.confirm).pack(side="right")
+        ttk.Button(actions, text=action, style="Accent.TButton", command=self.confirm).pack(side="right")
         ttk.Button(actions, text="取消", style="Quiet.TButton", command=self.destroy).pack(side="right", padx=6)
         ttk.Button(actions, text="另存核对清单", command=self.export_review).pack(side="left", padx=(0, 8))
         tk.Label(actions, text="方向和类别为建议值 · 辅助项目不重复相加", bg=theme.PAPER,
@@ -198,24 +251,24 @@ class Review(tk.Toplevel):
                 self.host.reveal(self.entries[code])
                 dialogs.showwarning("缺少一级名称", f"请核对并补充 {code} 的一级科目名称。", parent=self)
                 return
-        if len(self.reviewed) != len(self.source.unmatched):
+        if (self.reviewed or not self.batch) and len(self.reviewed) != len(self.source.unmatched):
             self.tabs.select(self.unmatched_panel)
             self._next_line()
             self.differences.focus_set()
             dialogs.showwarning("尚有未复核分录", "请逐笔核对未匹配分录，确认仅保留在差异清单。", parent=self)
             return
-        if not self.accept_scope.get():
+        if not self.batch and not self.accept_scope.get():
             dialogs.showwarning("尚未确认", "请核对主体、年度和各科目的方向及类别。", parent=self)
             return
         choices = {code: (title.get().strip(), side.get(), category.get() == "损益")
                    for code, (title, side, category) in self.fields.items()}
         try:
-            subject, rows = self.source.confirm(choices, accept_unmatched=bool(self.reviewed))
+            subject, rows = self.source.confirm(choices, accept_unmatched=bool(self.batch or self.reviewed))
         except (ValueError, OSError) as exc:
             dialogs.showwarning("暂不能导入", str(exc), parent=self)
             return
         app = self.app
-        if app.loaded_subject == subject:
+        if app.loaded_subject == subject and not self.on_loaded:
             self.destroy()
             return
         if not self.on_loaded and app.scan is not None and not dialogs.askyesno(

@@ -1,6 +1,5 @@
 """审计对话的本地账套入口。路径、候选与回复均不进入模型对话。"""
 
-from collections import Counter
 from pathlib import Path
 import re
 from tkinter import filedialog
@@ -246,6 +245,7 @@ def start(app, text, paths, outputs):
     folder = folders[0] if folders else None
     period = agent_ui._requested_period(re.sub(r"匹配\s*(?:TB|模板)?", "核对", text, flags=re.I))
     app.agent_paper_request = None
+    app.annual_requested = agent_ui._annual_request(text)
 
     def proceed():
         app.ledger_pending = None
@@ -422,25 +422,26 @@ def _confirm_excel(app, source, period, template, choices=None, approved=()):
     """原表明确的标准科目直接采用。其余只提问缺口，按批保留已确认的答复。"""
     choices = choices or source.suggestions()
 
+    annual = getattr(app, "annual_requested", False) is True
     def loaded(result):
         excel_ui.activate(app, source, *result)
+        app.annual_requested = False
+        if annual and app.loaded_subject.source_path:
+            if template:
+                app.template_var.set(str(template))
+            if period:
+                app.period_var.set(period)
+            return agent_ui._annual_job(app)
         _match(app, template, period)
 
     missing = [code for code, (name, _, _) in choices.items() if not name]
     pending = [code for code, (name, _, _) in choices.items() if code not in approved
                and (code not in source.names or excel_source.needs_review(code, name))]
+    if not approved and len(source.fingerprints) == 2 and (
+            source.unmatched or missing or (pending and app.store and app.store.data.get("ai_enabled"))):
+        agent_ui._live_status(app)
+        return excel_ui.review_pair(app, source, on_loaded=loaded)
     if not pending:
-        if source.unmatched:
-            counts = Counter(item.code for item in source.unmatched)
-            details = "、".join(f"{code}（{count} 条）" for code, count in counts.most_common(6))
-            if len(counts) > 6:
-                details += f" 等 {len(counts)} 个科目"
-            question = (f"余额表未列示的科目涉及 {len(source.unmatched)} 条分录，包括 {details}。\n"
-                        "这些科目的借方、贷方发生额各自抵消。请逐笔核对，确认后仅保留在差异清单，"
-                        "不计入 TB 或抽凭。")
-            return _ask(app, question,
-                        ["查看差异"], lambda value: excel_ui.Review(app, source, on_loaded=loaded, choices=choices)
-                        if value == "查看差异" else _confirm_excel(app, source, period, template, choices, approved))
         agent_ui._live_status(app, "正在汇总科目…")
         return app._async("正在校验 Excel 来源…", lambda: source.confirm(choices), loaded,
                           on_error=lambda exc: _error(app, exc))
@@ -552,7 +553,10 @@ def _match(app, template, period):
         summary = (f"### {subject.name} · {subject.year} 年 {subject.month} 月\n"
                    f"已读取 {len(app.rows)} 个科目，其中 **{matched} 个一级科目** 已匹配到 {groups} 个报表项目。")
         _say(app, summary + ("\n" + note if note else ""))
-        report_question(app)
+        if isinstance(subject, excel_source.ExcelSubject) and subject.source_path:
+            _say(app, "可以直接说「生成全套底稿」。我会一并生成账面 TB，把归属不明的项目列入待核清单。")
+        else:
+            report_question(app)
         app.agent_state_var.set("已读取账套")
         agent_ui.ledger_actions(app)
         return

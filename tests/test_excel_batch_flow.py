@@ -1,0 +1,100 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import tkinter as tk
+import unittest
+from unittest.mock import Mock, patch
+
+from tb_autofill import excel_source, excel_ui, ledger_chat
+
+try:
+    from test_excel_source import save_sheet, synthetic_pair
+except ImportError:
+    from tests.test_excel_source import save_sheet, synthetic_pair
+
+
+class BatchImportTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.app = app = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(app.destroy)
+        app.withdraw()
+        app._context_revision, app.busy, app.loaded_subject = 0, False, None
+        app.store = SimpleNamespace(data={"ai_enabled": True})
+        app._async = lambda _, work, done, on_error: done(work())
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.paths = [Path(folder.name) / name for name in ("余额.xlsx", "序时簿.xlsx")]
+        balance, journal = synthetic_pair()
+        for code, name in (("1122", "销货款"), ("1491", "销售代理佣金")):
+            balance.insert(-1, [code + ".01", name, "", ""] + [0] * 10)
+        for code, name, amounts in (("8888", "测试甲", (1, -1)), ("7777.01", "测试乙_明细", (1, 2, -3))):
+            journal.extend(journal[1][:11] + [code, name, "人民币", n, n, None] for n in amounts)
+        for path, rows in zip(self.paths, (balance, journal)):
+            save_sheet(path, rows)
+        self.source = excel_source.preview(*self.paths)
+
+    def dialog(self):
+        self.app.update_idletasks()
+        return next(w for w in self.app.winfo_children() if isinstance(w, excel_ui.Review))
+
+    @patch.object(excel_ui.ai.DeepSeekClient, "from_store")
+    @patch.object(excel_ui.dialogs, "askyesno", return_value=True)
+    def test_model_preview_before_request_and_one_approval_resumes_task(self, preview, factory):
+        client = factory.return_value
+        client.base_url, client.model = "https://service.invalid", "合成模型"
+
+        def answer(request):
+            preview.assert_called_once()
+            scope = preview.call_args.args[1]
+            for text in (client.base_url, client.model, "通用标签", "2 个一级编码"):
+                self.assertIn(text, scope)
+            self.assertNotIn("合成公司", str(request))
+            rows = [{"code": a["code"], "name": a["candidates"][0], "direction": "借", "profit": False}
+                    for a in request["context"]["accounts"]]
+            return {"answer": json.dumps({"accounts": rows})}
+        client.paper_text.side_effect = answer
+        with patch.object(excel_ui, "activate") as activate, patch.object(ledger_chat, "_match") as match:
+            ledger_chat._confirm_excel(self.app, self.source, "both", "TB.xlsx")
+            dialog = self.dialog()
+            client.paper_text.assert_called_once()
+            activate.assert_not_called()
+            match.assert_not_called()
+            text = "".join(w.cget("text") for w in dialog.winfo_children() if isinstance(w, tk.Label))
+            for value in ("8888（2 条）", "7777.01（3 条）", "仅保留在差异清单", "不计入 TB 或抽凭"):
+                self.assertIn(value, text)
+            self.assertEqual(dialog.fields["1122"][0].get(), "应收账款")
+            dialog.fields["1491"][0].set("自定义名称")
+            dialog.confirm()
+            rows = {r.code: r for r in activate.call_args.args[-1]}
+            self.assertEqual(rows["1491"].name, "自定义名称")
+            self.assertNotIn("8888", rows)
+            match.assert_called_once_with(self.app, "TB.xlsx", "both")
+
+    @patch.object(excel_ui.ai.DeepSeekClient, "from_store")
+    @patch.object(excel_ui.dialogs, "askyesno", return_value=False)
+    def test_no_consent_only_local_and_changed_source_blocked(self, _, factory):
+        loaded = Mock()
+        excel_ui.review_pair(self.app, self.source, loaded)
+        dialog = self.dialog()
+        factory.return_value.paper_text.assert_not_called()
+        self.assertEqual(dialog.fields["1491"][0].get(), "合同取得成本")
+        self.paths[1].write_bytes(b"changed")
+        with patch.object(excel_ui.dialogs, "showwarning") as warn:
+            dialog.confirm()
+            warn.assert_called_once()
+        loaded.assert_not_called()
+
+    @patch.object(excel_ui.ai.DeepSeekClient, "from_store")
+    @patch.object(excel_ui.dialogs, "askyesno", return_value=True)
+    def test_failed_model_leaves_local_batch_pending(self, _, factory):
+        self.app._async = lambda label, work, done, on_error: on_error(ValueError("invalid"))
+        loaded = Mock()
+        excel_ui.review_pair(self.app, self.source, loaded)
+        dialog = self.dialog()
+        self.assertIn("本地建议", dialog.batch)
+        self.assertEqual(dialog.fields["1122"][0].get(), "应收账款")
+        loaded.assert_not_called()

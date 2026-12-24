@@ -8,7 +8,7 @@ from tb_autofill import ledger_chat
 class ExcelChatReviewTests(unittest.TestCase):
     def test_hint_requires_explicit_adoption_and_classification(self):
         app = Mock()
-        source = Mock(names={}, unmatched=())
+        source = Mock(names={}, unmatched=(), fingerprints=("balance",))
         source.suggestions.return_value = {"1001": ("", "借", False), "8888": ("", "借", False)}
         source.root_hint.side_effect = lambda code: "库存现金" if code == "1001" else ""
         with patch.object(ledger_chat, "_ask") as ask, patch.object(ledger_chat, "_error") as error:
@@ -29,15 +29,12 @@ class ExcelChatReviewTests(unittest.TestCase):
 
     def test_unlisted_entries_must_be_reviewed_before_exclusion(self):
         app = Mock()
-        source = Mock(names={"1002": "银行存款"})
+        source = Mock(names={"1002": "银行存款"}, fingerprints=("balance", "journal"))
         source.suggestions.return_value = {"1002": ("银行存款", "借", False)}
         source.unmatched = [SimpleNamespace(code=code) for code in ["8888"] * 2 + ["7777.01"] * 3]
-        with patch.object(ledger_chat, "_ask") as ask, patch.object(ledger_chat.excel_ui, "Review") as review:
+        with patch.object(ledger_chat, "_ask") as ask, patch.object(ledger_chat.excel_ui, "review_pair") as review:
             ledger_chat._confirm_excel(app, source, "", None)
-            for text in ("5 条分录", "8888（2 条）", "7777.01（3 条）", "仅保留在差异清单", "不计入 TB 或抽凭"):
-                self.assertIn(text, ask.call_args.args[1])
-            ask.call_args.args[3]("确认导入")
-            review.assert_not_called()
-            ask.call_args.args[3]("查看差异")
+            ask.assert_not_called()
             review.assert_called_once()
+            source.confirm.assert_not_called()
             app._async.assert_not_called()

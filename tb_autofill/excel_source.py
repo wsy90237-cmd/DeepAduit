@@ -331,8 +331,43 @@ class Preview:
         verify(subject)
         return subject, self.ledger(subject)
 
+    def _occurrences(self, choices):
+        """只剔除明确、完整的本年利润结转凭证，再按末级逐户核对。"""
+        if not self.entries or self.names.get("4103") != "本年利润":
+            return {}
+        vouchers = defaultdict(list)
+        for item in self.entries:
+            vouchers[item.month, item.voucher].append(item)
+        transfers = defaultdict(Decimal)
+        blocked = set()
+        for lines in vouchers.values():
+            if not any(item.code == "4103" for item in lines):
+                continue
+            others = [item for item in lines if item.code != "4103"]
+            if not all(item.summary == "结转损益" for item in lines) or not all(
+                    choices.get(item.code[:4], ("", "", item.code.startswith("6")))[2] for item in others):
+                blocked.update(item.code[:4] for item in others)
+                continue
+            for item in others:
+                transfers[item.code] += item.credit - item.debit
+        amounts = defaultdict(Decimal)
+        for code, (_, values) in self.accounts.items():
+            root = code[:4]
+            if not choices[root][2]:
+                continue
+            opening, debit, credit, ending = _net(values)
+            if opening or ending or ((debit or credit) and code not in transfers):
+                blocked.add(root)
+                continue
+            amount = debit - credit + transfers[code]
+            for parent in _parents(code):
+                amounts[parent] += amount if choices[root][1] == "借" else -amount
+        closed = {code[:4] for code in transfers}
+        return {k: v for k, v in amounts.items() if k[:4] in closed - blocked}
+
     def ledger(self, subject):
         choices = json.loads(subject.root_settings)
+        occurrences = self._occurrences(choices)
         totals = defaultdict(list)
         for code, (_, values) in self.accounts.items():
             for parent in _parents(code):
@@ -345,7 +380,8 @@ class Preview:
             sign = 1 if direction == "借" else -1
             rows.append(LedgerRow(code, path[-1], "/".join(path), direction, sign * opening,
                                   sign * ending, debit, credit, len(path), subject.id, subject.year,
-                                  12, is_profit_loss=profit, ledger_id=subject.ledger_id))
+                                  12, is_profit_loss=profit, ledger_id=subject.ledger_id,
+                                  period_amount=occurrences.get(code)))
         return rows
 
 
@@ -411,9 +447,15 @@ def paper_data(subject, codes, with_journal, limit):
     wanted = tuple(dict.fromkeys(codes))
     ledger = source.ledger(subject)
     roots = {row.code for row in ledger if row.level == 1}
-    if not wanted or not set(wanted) <= roots:
-        raise ValueError("企业 Excel 底稿需选择已确认的一级科目。")
-    rows = tuple(row for row in ledger if row.code[:4] in wanted)
+    if set(wanted) - roots:
+        from . import audit_index
+        for index in ("1-070", "1-130", "1-060", "1-380", "1-090"):
+            paper = audit_index.find(audit_index.bundled(), index)
+            if paper:
+                roots.update(r.code for r in audit_index.reserve_components(ledger, paper))
+    if not wanted or not set(wanted) <= roots or any(set(_parents(c)[:-1]) & set(wanted) for c in wanted):
+        raise ValueError("企业 Excel 底稿需选择已确认的一级科目或已勾稽的备抵分项。")
+    rows = tuple(row for row in ledger if set(_parents(row.code)).intersection(wanted))
     auxiliary, checks = [], []
     for row in rows:
         if row.code not in source.auxiliary:
@@ -434,7 +476,9 @@ def paper_data(subject, codes, with_journal, limit):
                          key=lambda item: (item.date, int(item.line)), reverse=True)
         journal = JournalRows(entries[:limit], complete=len(entries) <= limit and
                               all(group.complete for group in groups.values()))
-    warnings = ["企业 Excel：父级由末级汇总，辅助核算按组合维度列示；未提供上年及独立损益发生额。"]
+    warnings = ["企业 Excel：父级由末级汇总，辅助核算按组合维度列示。未提供上年发生额。"]
+    if any(row.is_profit_loss and row.period_amount is not None for row in rows):
+        warnings.append("本期损益取序时簿借贷净额，剔除与本年利润对应、整张摘要为结转损益的凭证，需复核结转口径。")
     if not subject.source_path:
         warnings.append("仅导入余额表，主体与年度由用户确认，未与序时簿核对。")
     if source.unmatched:
