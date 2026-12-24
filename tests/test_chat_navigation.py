@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tb_autofill import agent_ui, ledger_chat
+from tb_autofill.agent import AgentEvent
 
 
 class ChatNavigationTests(unittest.TestCase):
@@ -23,6 +24,29 @@ class ChatNavigationTests(unittest.TestCase):
             agent_ui.build(app)
         app.update()
         self.app = app
+
+    def test_activity_shows_actual_step_before_reply_and_stops(self):
+        app = self.app
+        agent_ui._append_message(app, "me", "核对账套")
+        agent_ui._on_event(app, AgentEvent(1, "", "thinking", "思考中"))
+        app.update()
+        self.assertTrue(app.agent_spinner.winfo_ismapped())
+        self.assertIn("等待模型回复", app.agent_live.cget("text"))
+        self.assertIsNone(app.agent_turn_avatar)
+        timer = app.agent_spin_timer
+        start = app.agent_spinner.itemcget("arc", "start")
+        agent_ui._on_event(app, AgentEvent(2, "", "progress", "正在编制 3/9 · 货币资金"))
+        self.assertEqual(app.agent_spin_timer, timer)
+        self.assertEqual(app.agent_live.cget("text"), "正在编制 3/9 · 货币资金")
+        app.agent_spin_started -= 2
+        app.after(100, app.quit)
+        app.mainloop()
+        self.assertNotEqual(app.agent_spinner.itemcget("arc", "start"), start)
+        self.assertNotEqual(app.agent_elapsed.cget("text"), "0:00")
+        agent_ui._live_status(app)
+        app.update()
+        self.assertIsNone(app.agent_spin_timer)
+        self.assertFalse(app.agent_spinner.winfo_ismapped())
 
     def test_shortcuts_track_ledger_and_scan_without_sending(self):
         app = self.app

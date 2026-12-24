@@ -53,6 +53,19 @@ class InvestigationLoopTests(unittest.TestCase):
             self.assertEqual(json.loads(messages[-1]["content"]),
                              {"index": "1-010", "check": action, "hits": count})
 
+    def test_zero_hits_and_early_finish_supplements_locally(self):
+        self.client.chat_tools.side_effect = [
+            {"tool_calls": [request("negative")]}, {"tool_calls": []}]
+        progress = []
+        notes = audit_job._investigate(*self.args, progress=progress.append)
+        self.assertIn("本地规则补查", notes[0])
+        self.assertIn("第24行", str(notes))
+        self.assertIn("1002.01，借方 1.00 元", str(notes))
+        self.assertIn("核对原始单据", str(notes))
+        self.assertIn("第 2 轮", progress[1])
+        self.assertLessEqual(len(notes) - 1, 5)
+        self.assertEqual(self.client.chat_tools.call_count, 2)
+
     def test_limit_allows_final_review_only(self):
         self.client.chat_tools.side_effect = [
             {"tool_calls": [request(action, index)]} for index in ("1-010", "2-070")

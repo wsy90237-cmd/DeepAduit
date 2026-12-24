@@ -1057,7 +1057,7 @@ class App(tk.Tk):
         if event.widget is self and not hasattr(self, "_drop_proc"):
             from . import file_drop, ledger_chat
             if file_drop.install(self, lambda paths: ledger_chat.drop(self, paths)):
-                self.agent_input_hint.configure(text="输入消息，或把文件拖到这里…")
+                self.agent_input_hint.configure(text="拖入文件，告诉我想核对什么…")
 
     # ---------- 基础设施 ----------
 
@@ -1963,6 +1963,13 @@ class App(tk.Tk):
 
     def _set_busy(self, busy, text=""):
         self.busy = busy
+        if hasattr(self, "agent_live") and (not busy or self.active_page == "agent"):
+            from . import agent_ui
+            agent_ui._live_status(self, text if busy else "")
+            if busy:
+                self.agent_start_btn.pack_forget()
+            else:
+                self.agent_start_btn.pack(side="right", before=self.agent_scope_btn)
         self.home_excel.configure(state="disabled" if busy else "normal")
         self.home_read.configure(state="disabled" if busy or self.current_subject is None else "normal")
         if busy:

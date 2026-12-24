@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from datetime import datetime
 from pathlib import Path
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, ttk
 
@@ -88,7 +89,7 @@ def build(app):
                              spacing1=2, spacing3=2)
     app.agent_chat.grid(row=0, column=0, sticky="nsew")
     app.agent_bubbles = []
-    reply = theme.px(app, 40)
+    reply = theme.px(app, 38)
     reply_tags = ("agent", "agent_heading", "agent_list")
 
     previous_width = None
@@ -109,9 +110,9 @@ def build(app):
     for tag in reply_tags:
         app.agent_chat.tag_configure(tag, foreground=TX, font=theme.font(12),
                                      lmargin1=reply, lmargin2=reply,
-                                     spacing2=theme.px(app, 5), spacing3=theme.px(app, 4))
-    app.agent_chat.tag_configure("agent_heading", font=theme.font(14, weight="bold"),
-                                 spacing1=theme.px(app, 6))
+                                     spacing2=theme.px(app, 4), spacing3=theme.px(app, 6))
+    app.agent_chat.tag_configure("agent_heading", font=theme.font(13, weight="bold"),
+                                 spacing1=theme.px(app, 10))
     app.agent_chat.tag_configure("agent_list", lmargin1=reply + theme.px(app, 6),
                                  lmargin2=reply + theme.px(app, 22))
     app.agent_chat.tag_configure("agent_bold", font=theme.font(12, weight="bold"))
@@ -154,6 +155,24 @@ def build(app):
     app.ledger_actions = None
     _show_welcome(app)
 
+    # 进度独占一行。长任务名不会挤掉停止按钮，翻看上文时也能看到当前步骤。
+    activity = tk.Frame(chat, bg=BG)
+    activity.grid(row=1, column=0, columnspan=2, sticky="ew", padx=theme.px(app, 8), pady=(6, 0))
+    activity.grid_remove()
+    activity.columnconfigure(1, weight=1)
+    size, inset = theme.px(app, 20), theme.px(app, 3)
+    spinner = tk.Canvas(activity, width=size, height=size, bg=BG, bd=0, highlightthickness=0)
+    spinner.grid(row=0, column=0)
+    spinner.create_oval(inset, inset, size - inset, size - inset, outline=BORDER, width=2)
+    spinner.create_arc(inset, inset, size - inset, size - inset, style="arc", extent=115,
+                       outline=ACC, width=2, tags="arc")
+    app.agent_spinner = spinner
+    app.agent_live = _label(activity, "", fg=TX, size=10, bg=BG)
+    app.agent_live.grid(row=0, column=1, sticky="ew", padx=theme.px(app, 7))
+    app.agent_elapsed = _label(activity, "", bg=BG)
+    app.agent_elapsed.grid(row=0, column=2)
+    app.agent_spin_timer = None
+
     # 确认与提问直接显示在对话页里，不再依赖弹窗：弹窗在部分 Windows 环境下看不到。
     app.agent_prompt = tk.Frame(chat, bg=CARD, highlightthickness=1, highlightbackground=ACC,
                                 highlightcolor=ACC, bd=0)
@@ -169,13 +188,13 @@ def build(app):
     editor = tk.Frame(composer, bg=CARD)
     editor.grid(sticky="ew", padx=theme.px(app, 12), pady=theme.px(app, 10))
     editor.columnconfigure(0, weight=1)
-    app.agent_input = tk.Text(editor, height=2, width=1, wrap="word", relief="flat", borderwidth=0,
+    app.agent_input = tk.Text(editor, height=2, width=1, wrap="char", relief="flat", borderwidth=0,
                               bg=CARD, fg=TX, font=theme.font(12), padx=4, pady=3,
                               highlightthickness=0, insertbackground=TX)
     app.agent_input.grid(row=0, column=0, sticky="ew")
     app.agent_input.bind("<Return>", _on_send_key)
-    app.agent_input_hint = tk.Label(editor, text=f"给 {brand.AGENT_NAME} 发消息…  Shift + Enter 换行", bg=CARD,
-                                    fg=SEC, font=theme.font(12))
+    app.agent_input_hint = tk.Label(editor, text=f"想让 {brand.AGENT_NAME} 核对什么？", bg=CARD,
+                                    fg=SEC, font=theme.font(11), cursor="xterm", bd=0, padx=0, pady=0)
     app.agent_input_hint.bind("<Button-1>", lambda _event: app.agent_input.focus_set())
 
     def fit_input(_event=None):
@@ -195,7 +214,7 @@ def build(app):
         if app.agent_input.get("1.0", "end-1c"):
             app.agent_input_hint.place_forget()
         else:
-            app.agent_input_hint.place(x=4, y=3)
+            app.agent_input_hint.place(x=8, y=4)
         _refresh_send_preview(app, app.loaded_subject)
 
     app.agent_input.bind("<<Modified>>", sync_input, add="+")
@@ -231,10 +250,10 @@ def build(app):
     app.agent_scope_btn = ttk.Button(buttons, text="本地处理", style="CardQuiet.TButton",
                                       command=toggle_preview)
     app.agent_scope_btn.pack(side="left")
-    app.agent_live = _label(buttons, "", fg=SEC, size=11)
     app.agent_start_btn = theme.Action(buttons, "", lambda: _send(app), icon="send", primary=True)
     app.agent_start_btn.pack(side="right")
     app.agent_stop_btn = ttk.Button(buttons, text="停止", style="CardQuiet.TButton", command=lambda: stop(app), state="disabled")
+    _label(buttons, "Shift + Enter 换行").pack(side="left", padx=8)
 
     # ---- 右侧：本次运行 ----
     side_area = layout.scroll_host(main, bg=BG)
@@ -376,10 +395,9 @@ def _update_meters(app, context):
     budget = getattr(context, "budget", None)
     if not meters or budget is None:
         return
-    import time as _time
     meters["model"].set_usage(budget.model_calls, budget.max_model_calls)
     meters["tool"].set_usage(budget.tool_calls, budget.max_tool_calls)
-    elapsed = int(max(0, _time.monotonic() - budget.started_at))
+    elapsed = int(max(0, time.monotonic() - budget.started_at))
     limit = int(budget.max_seconds)
     meters["time"].set_usage(elapsed, limit, f"{elapsed // 60}:{elapsed % 60:02d} / {limit // 60}:{limit % 60:02d}")
 
@@ -671,7 +689,9 @@ def _insert_prose(app, text, tag):
         heading = re.match(r"^#{1,6}\s+(.+)$", line)
         if heading:
             style, line = "agent_heading", heading[1]
-        elif re.match(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", line):
+        elif re.fullmatch(r"\*\*[^*]{1,32}\*\*", line):
+            style, line = "agent_heading", line[2:-2]
+        elif re.match(r"^\s*(?:[-*+•]\s+|\d+[.)、]\s+)", line):
             style = "agent_list"
             line = re.sub(r"^\s*[-*+]\s+", "•  ", line.lstrip())
         elif not line.strip():
@@ -733,13 +753,13 @@ def _append_message(app, role, text):
         app.agent_chat.see("end")
 
 
-def _show_delivery(app, count):
+def _show_delivery(app, count, *, folder=None):
     if not count:
         return
     chat = app.agent_chat
     follow = chat.yview()[1] == 1
     button = ttk.Button(chat, text=f"查看 {count} 个文件", style="Quiet.TButton",
-                        command=lambda: app.agent_arrange(show_details=True))
+                        command=lambda: os.startfile(str(folder)) if folder else app.agent_arrange(show_details=True))
     chat.configure(state="normal")
     start = chat.index("end-1c")
     chat.window_create(start, window=button)
@@ -812,15 +832,28 @@ def _refresh_shortcuts(app):
     app.agent_shortcut_state = state
 
 
+def _spin_activity(app):
+    elapsed = time.monotonic() - app.agent_spin_started
+    app.agent_spinner.itemconfigure("arc", start=90 - int(elapsed * 320) % 360)
+    app.agent_elapsed.configure(text=f"{int(elapsed) // 60}:{int(elapsed) % 60:02d}")
+    app.agent_spin_timer = app.after(50, lambda: _spin_activity(app))
+
+
 def _live_status(app, text=""):
     label = getattr(app, "agent_live", None)
     if label is None:
         return
-    if text:
-        label.configure(text=text)
-        label.pack(side="left", padx=(8, 0))
-    else:
-        label.pack_forget()
+    if not text:
+        if app.agent_spin_timer is not None:
+            app.after_cancel(app.agent_spin_timer)
+            app.agent_spin_timer = None
+        label.master.grid_remove()
+        return
+    label.configure(text=text)
+    if app.agent_spin_timer is None:
+        label.master.grid()
+        app.agent_spin_started = time.monotonic()
+        _spin_activity(app)
 
 
 def suggest(app, text):
@@ -989,13 +1022,45 @@ def _social_reply(text):
 
 
 def _annual_request(text):
-    if re.search("不要|不做|不用|先别|别做|别生成|别出|暂缓|取消|停止|仅|只做|怎么|如何|为什么|能否|[?？]", text):
+    text = re.sub(r"(?:仅|只)(?:在)?(?:本地|本机)", "本地", text)
+    if re.search("不要|不做|不用|不生成|不试跑|别试跑|先别|别做|别生成|别出|(?:不|别)(?:在)?本[地机]|暂缓|取消|停止|仅|只做|怎么|如何|为什么|能否|[?？]", text):
         return False
+    if re.search(r"(?:整套|一套|全套|全部|所有)(?:审计|年度|的|年审)*工作底稿|(?:本地|本机)试跑(?:年度审计|年审)", text):
+        return True
     return bool(re.search(r"(?:整套|一套|全套|全部|所有)(?:审计|年度|的)*底稿|账表导入.*底稿生成|从账表.*到底稿|年度审计初稿|年度审计草稿|(?:生成|编制|做出|出具|完成)(?:全年|年度)(?:审计)?底稿|从导入.*到底稿", text))
 
 
 _CHECK_SCOPE = ("按报表索引发送分录总数、12 月及负数条数，返回检查动作和候选条数。"
                 "最多检查 5 项，每项最多 3 条，含复核最多 6 轮。")
+
+
+def _annual_trial(app, source, choices):
+    """独立试跑不激活账套，不继承已打开项目的模板、签名或模型授权。"""
+    from . import audit_job, ledger_chat
+    revision = app._context_revision
+    label = f"{source.company} · {source.year} 年度"
+    ledger_chat._say(app, f"找到{label}的两张表，共 {len(source.entries)} 条分录。"
+                     "我会在本机按建议口径试算，把有疑问的科目和抵消分录单独列出，不更改当前账套。")
+
+    def work():
+        subject, rows = source.confirm(choices, accept_unmatched=True)
+        snapshot = agent_module.ProjectSnapshot(subject, tuple(rows), label, "", "元",
+            ("opening", "ending"), None, (), tuple(audit_index.bundled()))
+        folder = agent_tools.fallback_output_dir(snapshot) / datetime.now().strftime("待复核试跑-%Y%m%d-%H%M%S")
+        return audit_job.run(snapshot, folder, provisional=True,
+            current=lambda: app._context_revision == revision,
+            progress=lambda message: app._post(lambda: _live_status(app, message)))
+
+    def done(result):
+        dest, count, pending = result
+        app._audit("annual_trial", papers=count, gaps=len(pending))
+        app.agent_state_var.set("试跑完成 · 待复核")
+        ledger_chat._say(app, f"**{label}** 的账面 TB 已核平，{count} 册底稿草稿已回读。\n\n"
+                         "**请先核对这些事项**\n" + "\n".join(f"- {p}" for p in pending)
+                         + "\n\n抽查依据和原始凭证行见《交付说明》。本次试跑未确认科目归属。")
+        _show_delivery(app, len(list(dest.iterdir())), folder=dest)
+
+    app._async("正在复核两份原表…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
 
 
 def _annual_job(app, *, authorized=False, approved_client=None):
@@ -1862,13 +1927,13 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
     _reset_meters(app, context)
     app.agent_running = True
     app.agent_start_btn.configure(state="disabled")
-    app.agent_stop_btn.pack(side="right", padx=6)
+    app.agent_stop_btn.pack(side="right", padx=6, before=app.agent_scope_btn)
     app.agent_stop_btn.configure(state="normal")
     _sync_reexport(app)
     _show_artifacts(app, context)
     app._set_busy(True, f"{brand.AGENT_NAME} 正在处理任务…")
     app.agent_state_var.set("运行中")
-    _live_status(app, "正在思考…")
+    _live_status(app, "正在准备本次核查…")
 
     def current_run():
         return app.agent_runtime is runtime and app._context_revision == snapshot.app_revision
@@ -2028,17 +2093,14 @@ def _on_event(app, event):
     if event.kind == "tool_result" and context is not None:
         # 产物随写随显示，不等整次运行结束。
         _show_artifacts(app, context)
-    if event.kind == "thinking":
-        app.agent_state_var.set("思考中…")
-        _live_status(app, "正在思考…")
+    if event.kind in {"thinking", "progress", "tool"}:
+        title = event.title
+        if event.kind == "thinking":
+            calls = sum(item.kind == "thinking" for item in app.agent_events)
+            title = f"等待模型回复 · 第 {calls} 轮"
+        app.agent_state_var.set(title.partition("：")[0] if event.kind == "tool" else title)
+        _live_status(app, title)
         return
-    if event.kind == "progress":
-        app.agent_state_var.set(event.title)
-        _live_status(app, "正在处理…")
-        return
-    if event.kind == "tool":
-        app.agent_state_var.set(event.title.partition("：")[0])
-        _live_status(app, "正在核对…")
     if event.kind not in {"tool", "tool_result", "model_request", "answer", "thought"}:
         detail = str(event.detail or "")
         detail = detail if len(detail) <= 40 else detail[:40] + "…"
@@ -2181,6 +2243,8 @@ def _ask_approval(app, request):
     _track(app, pending)
 
     def done(decision):
+        if decision.approved:
+            _live_status(app, "正在写入文件…" if request.kind == "write" else "正在继续核查…")
         pending["decision"] = decision
         pending["event"].set()
 
@@ -2188,8 +2252,8 @@ def _ask_approval(app, request):
         if pending["event"].is_set():
             return
         try:
-            app.agent_state_var.set("等待你确认写入")
-            _live_status(app, "等待确认")
+            app.agent_state_var.set(request.title)
+            _live_status(app)
             prompt_approval(app, request, done)
         except Exception as exc:  # 面板都画不出来时如实拒绝，不让运行线程空等
             note = f"确认面板无法显示：{type(exc).__name__}: {exc}"[:300]

@@ -444,8 +444,12 @@ def journals(source, codes, limit):
 
 def paper_data(subject, codes, with_journal, limit):
     source = reload_source(subject)
+    return _paper_from_snapshot(source, subject, source.ledger(subject), codes, with_journal, limit)
+
+
+def _paper_from_snapshot(source, subject, ledger, codes, with_journal, limit):
+    """整套出册共用一次解析的账表，调用方在每册取数前核对来源版本。"""
     wanted = tuple(dict.fromkeys(codes))
-    ledger = source.ledger(subject)
     roots = {row.code for row in ledger if row.level == 1}
     if set(wanted) - roots:
         from . import audit_index

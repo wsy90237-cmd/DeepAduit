@@ -246,6 +246,8 @@ def start(app, text, paths, outputs):
     period = agent_ui._requested_period(re.sub(r"匹配\s*(?:TB|模板)?", "核对", text, flags=re.I))
     app.agent_paper_request = None
     app.annual_requested = agent_ui._annual_request(text)
+    app.annual_local = bool(re.search(r"(?:本地|本机)(?:运行|试跑|生成|编制|做|处理|核查)", text))
+    app.annual_trial = bool(re.search(r"(?:本地|本机)试跑", text))
 
     def proceed():
         app.ledger_pending = None

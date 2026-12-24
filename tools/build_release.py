@@ -57,6 +57,12 @@ def verify_native(executable):
         native = result.get('native_modules')
         if not isinstance(native, dict) or set(native) != NATIVE_MODULES or any(value is not True for value in native.values()):
             raise RuntimeError("拒绝发布：业务模块并非全部原生编译")
+        smoke = Path(folder) / "gui.json"
+        run = subprocess.run([str(executable), "--gui-smoke", f"--gui-smoke-report={smoke}"], timeout=90)
+        status = json.loads(smoke.read_text(encoding="utf-8")) if smoke.exists() else {}
+        if run.returncode != 0 or status.get("gui_ready") is not True:
+            raise RuntimeError(f"主窗口启动自检失败（退出码 {run.returncode}）：{status.get('error', '未确认首帧')}")
+        result["checks"].append("gui_first_frame")
         return result
 
 

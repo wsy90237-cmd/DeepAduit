@@ -3,7 +3,7 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from openpyxl import load_workbook
 from tb_autofill import agent, agent_ui, audit_index, audit_job, excel_source, fields
@@ -71,7 +71,10 @@ class AnnualJobTests(unittest.TestCase):
         save_sheet(template, [["试算平衡表", "单位：元"], ["科目名称", "期初账面余额", "期末账面余额"],
                               ["银行存款", 77, None], ["应付账款", None, None]])
         snapshot = replace(self.snapshot, template_path=str(template), template_digest=fields.file_digest(template))
-        folder, count, gaps = audit_job.run(snapshot, self.root / "draft")
+        with patch.object(excel_source, "reload_source", wraps=excel_source.reload_source) as parse:
+            folder, count, gaps = audit_job.run(snapshot, self.root / "draft")
+            # 年度账表读取一次，账面 TB 独立复核一次，各册共用年度快照。
+            self.assertEqual(parse.call_count, 2)
         self.assertEqual(count, 2)
         self.assertTrue((folder / "账面TB.xlsx").exists())
         self.assertTrue((folder / "模板复核.csv").exists())

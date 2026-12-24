@@ -54,7 +54,7 @@ def _template(snapshot, folder, gaps):
         gaps.append("用户模板无可安全写入的空白字段，已保留复核清单。")
 
 
-def _investigate(source, projects, rows, library, client, *, verify=lambda: None):
+def _investigate(source, projects, rows, library, client, *, verify=lambda: None, progress=lambda text: None):
     """模型只选检查项目和方法，行号、金额、命中结果均来自本地。"""
     grouped = {}
     for paper in projects:
@@ -67,6 +67,9 @@ def _investigate(source, projects, rows, library, client, *, verify=lambda: None
               "negative": sum(i.debit < 0 or i.credit < 0 for i in items)} for key, items in grouped.items()]
     names = {paper.index_no: paper.name for paper in projects}
     actions = {"cutoff": "截止测试", "negative": "红字核查", "sample": "凭证抽查"}
+    followup = {"cutoff": "核对原始单据日期与入账期间，补查次年年初记录",
+                "negative": "追溯原凭证，核对冲销依据与审批",
+                "sample": "按分录金额绝对值选取，核对原始单据与入账金额"}
     results = {}
 
     def inspect(index, action):
@@ -94,8 +97,9 @@ def _investigate(source, projects, rows, library, client, *, verify=lambda: None
              "每次收到本机候选条数 hits（每项最多三条）后复核，必要时补查其他组合。累计最多五项，不重复。"
              "复核完毕或达到五项时停止调用工具，回复结束。"},
             {"role": "user", "content": json.dumps(facts)}]
-        for _ in range(6):
+        for turn in range(6):
             verify()
+            progress(f"正在请模型{'复核候选条数' if results else '选择优先核查项目'} · 第 {turn + 1} 轮")
             try:
                 reply = client.chat_tools(messages.copy(), [schema])
             except ai.AIError:
@@ -132,7 +136,10 @@ def _investigate(source, projects, rows, library, client, *, verify=lambda: None
                 break
             messages.append({"role": "assistant", "content": "", "tool_calls": accepted})
             messages.extend(feedback)
-    if not results or interrupted:
+    if len(results) < 5 and (not any(results.values()) or interrupted):
+        if results and not interrupted:
+            method = "模型所选检查未命中，已用本地规则补查"
+        progress("正在本地筛查红字、年末截止及大额分录")
         for metric, action in (("negative", "negative"), ("december", "cutoff"), ("lines", "sample")):
             ranked = sorted(facts, key=lambda f: -f[metric])
             for fact in ranked[:2]:
@@ -142,8 +149,10 @@ def _investigate(source, projects, rows, library, client, *, verify=lambda: None
                     inspect(fact["index"], action)
     notes = [f"优先核查 · {method} · 已剔除明确的损益结转，候选需查原件"]
     for (index, action), picked in results.items():
-        refs = "、".join(f"第{i.line}行（{i.date} {i.voucher}）" for i in picked)
-        notes.append(f"{index} {names[index]} · {actions[action]} · {refs or '已读范围内未命中'}")
+        refs = "、".join(f"第{i.line}行（{i.date} {i.voucher}，{i.code}，"
+                        f"{'借' if i.debit else '贷'}方 {i.debit or i.credit:,.2f} 元）" for i in picked)
+        detail = f"{refs}。{followup[action]}。" if refs else "已读范围内未命中"
+        notes.append(f"{index} {names[index]} · {actions[action]} · {detail}")
     return notes
 
 
@@ -151,6 +160,7 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
     subject, rows = snapshot.subject, snapshot.rows
     if not isinstance(subject, excel_source.ExcelSubject) or not subject.source_path:
         raise ValueError("请同时提供全年科目余额表和凭证序时簿。")
+    progress("正在复核余额表和序时簿的来源版本")
     source = excel_source.reload_source(subject)
     if ledger_digest(source.ledger(subject)) != ledger_digest(rows):
         raise ValueError("科目余额与当前版本不一致，请重新读取。")
@@ -159,7 +169,13 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
     if source.unmatched:
         gaps.append(f"余额表未列示 {len(source.unmatched)} 条抵消分录，未纳入抽样。见账表核对清单。")
     if provisional:
-        gaps.append("试跑使用建议一级名称与方向，尚未经人工确认。未列示分录仅在本次试跑排除。")
+        from . import excel_suggestions
+        choices = json.loads(subject.root_settings)
+        pending = excel_suggestions.decisions(source, choices)
+        if pending:
+            gaps.insert(0, "请核对名称、方向和类别：" + "、".join(
+                f"{code} {choices[code][0]}（{choices[code][1]}）" for code in pending) + "。")
+        gaps.append("试跑按建议名称和方向汇总，尚未经人工确认。")
     destination = Path(destination).absolute()
     if destination.exists():
         raise FileExistsError("已有同名交付文件夹，请另选位置。")
@@ -178,7 +194,7 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
         folder.mkdir()
         check()
         progress("逐户核对发生额，重算期初、发生额和期末借贷合计")
-        tb = trial_balance.generate(folder / "账面TB.xlsx", subject, rows)
+        tb = trial_balance.generate(folder / "账面TB.xlsx", subject, rows, provisional=provisional)
         digest = fields.file_digest(tb)
         source.export_review(folder / "账表核对清单.html")
         if snapshot.template_path:
@@ -189,17 +205,17 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
                 gaps.append(f"模板副本未完成：{exc}")
         check()
         progress("按分录分布选择优先检查，定位原始凭证行")
-        checks = _investigate(source, projects, rows, library, client, verify=check)
+        checks = _investigate(source, projects, rows, library, client, verify=check, progress=progress)
         check()
         count = 0
 
         def data_for(paper, accounts):
             nonlocal count
             count += 1
-            if not current():
-                raise ValueError("任务已停止。")
             progress(f"正在编制 {count}/{len(projects)} · {paper.name}")
-            data = excel_source.paper_data(subject, [a.code for a in accounts], True, len(source.entries))
+            check()
+            data = excel_source._paper_from_snapshot(source, subject, rows, [a.code for a in accounts],
+                                                     True, len(source.entries))
             if any(a.is_profit_loss and a.period_amount is None for a in accounts):
                 gaps.append(f"{paper.name}：无法独立核实本期损益，保留空缺。")
             return data

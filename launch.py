@@ -90,9 +90,52 @@ def _selftest(report=None):
     return 0
 
 
+def _gui_smoke():
+    """Run in a separate process, with fresh settings, logs and knowledge storage."""
+    import os
+    with tempfile.TemporaryDirectory(prefix="attesta_gui_") as folder:
+        os.environ["LOCALAPPDATA"] = folder
+        from tb_autofill.gui import App
+
+        errors = []
+
+        class SmokeApp(App):
+            def report_callback_exception(self, exc_type, exc, tb):
+                errors.append(exc)
+
+        app = SmokeApp()
+        try:
+            app.update()
+            if errors:
+                raise errors[0]
+            if not app.winfo_viewable() or not app.agent_input.winfo_viewable() or app.agent_input.winfo_width() <= 1:
+                raise RuntimeError("主窗口或对话输入框未正常显示")
+        finally:
+            app.destroy()
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         report = next((arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--selftest-report=")), None)
         raise SystemExit(_selftest(report))
-    from tb_autofill.gui import main
-    main()
+    if "--gui-smoke" in sys.argv:
+        report = next((arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--gui-smoke-report=")), None)
+        try:
+            _gui_smoke()
+            result = {"gui_ready": True}
+        except Exception as exc:
+            result = {"gui_ready": False, "error": f"{type(exc).__name__}: {exc}"}
+        if report:
+            with Path(report).open("x", encoding="utf-8") as stream:
+                json.dump(result, stream, ensure_ascii=False)
+        if sys.stdout is not None:
+            print(result)
+        raise SystemExit(0 if result["gui_ready"] else 1)
+    try:
+        from tb_autofill.gui import main
+        main()
+    except Exception as exc:
+        if sys.platform == "win32" and "__compiled__" in globals():
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, f"{type(exc).__name__}: {exc}", f"{APP_NAME} 启动失败", 0x10)
+        raise

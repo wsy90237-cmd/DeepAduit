@@ -41,6 +41,34 @@ class BatchImportTests(unittest.TestCase):
         self.app.update_idletasks()
         return next(w for w in self.app.winfo_children() if isinstance(w, excel_ui.Review))
 
+    def test_local_trial_does_not_activate_or_authorize(self):
+        app = self.app
+        app.scan = None
+        app.agent_state_var, app._audit, app._post = Mock(), Mock(), Mock()
+        with patch.object(ledger_chat, "_desktop", return_value=self.paths[0].parent), \
+                patch.object(ledger_chat, "_say"), patch.object(ledger_chat, "_ask") as ask, \
+                patch.object(excel_ui.ai.DeepSeekClient, "from_store") as client, \
+                patch.object(ledger_chat.agent_ui, "_show_delivery"), \
+                patch("tb_autofill.audit_job.run", return_value=(self.paths[0].parent, 2, [])) as run:
+            ledger_chat.start(app, "读取两张表，本地试跑全套底稿", self.paths, [])
+            run.assert_called_once()
+            self.assertTrue(run.call_args.kwargs["provisional"])
+            self.assertFalse(run.call_args.args[0].template_path)
+            self.assertIsNone(app.loaded_subject)
+            ask.assert_not_called()
+            client.assert_not_called()
+            self.assertFalse(ledger_chat.agent_ui._annual_request("先别本地试跑全套底稿"))
+
+    def test_local_generation_keeps_exception_review(self):
+        app = self.app
+        app.annual_requested = app.annual_local = True
+        with patch.object(ledger_chat, "_say"), patch.object(ledger_chat, "_ask") as ask, \
+                patch.object(excel_ui.ai.DeepSeekClient, "from_store") as client:
+            ledger_chat._confirm_excel(app, self.source, "", None)
+            ask.assert_not_called()
+            client.assert_not_called()
+            self.assertIsNotNone(self.dialog())
+
     @patch.object(excel_ui.ai.DeepSeekClient, "from_store")
     def test_annual_preview_once_and_resume_after_exceptions(self, factory):
         app = self.app

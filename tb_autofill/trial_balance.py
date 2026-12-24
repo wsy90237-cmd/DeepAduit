@@ -48,7 +48,7 @@ def _lines(subject, rows):
     return lines, totals
 
 
-def _template(path, subject, lines):
+def _template(path, subject, lines, *, provisional=False):
     book = Workbook()
     sheet = book.active
     sheet.title = "账面 TB"
@@ -56,7 +56,8 @@ def _template(path, subject, lines):
     sheet.sheet_view.showGridLines = False
     for col in "ABCDEFGH":
         sheet.column_dimensions[col].width = 31 if col == "B" else 19
-    for i, label in enumerate(("账面试算平衡表  ·  草稿",
+    title = "账面试算平衡表  ·  本地试跑，科目及方向待复核" if provisional else "账面试算平衡表  ·  草稿"
+    for i, label in enumerate((title,
                                f"{subject.name}    {subject.year} 年 {subject.month} 月    单位：人民币元",
                                "余额按一级科目净额分列，发生额保留原借贷方向。未填调整分录及审定数。"), 1):
         sheet.merge_cells(start_row=i, start_column=1, end_row=i, end_column=8)
@@ -91,7 +92,7 @@ def _template(path, subject, lines):
     book.close()
 
 
-def generate(path, subject, rows):
+def generate(path, subject, rows, *, provisional=False):
     output = Path(path).absolute()
     if output.suffix.lower() != ".xlsx" or output.exists():
         raise ValueError("请选择新的 .xlsx 文件，不能覆盖已有文件。")
@@ -101,7 +102,7 @@ def generate(path, subject, rows):
     with TemporaryDirectory(prefix=".tb-", dir=output.parent) as folder:
         template = Path(folder) / "base.xlsx"
         result = Path(folder) / "result.xlsx"
-        _template(template, subject, lines)
+        _template(template, subject, lines, provisional=provisional)
         scan = TemplateScan(template, file_digest(template), [], [])
         # 金额已按源编码直接列入。复用 COM 重算和保护区域逐格验证，不另做文字匹配。
         workbook.write_results(scan, [], result, allow_empty=True, source_subject=subject)

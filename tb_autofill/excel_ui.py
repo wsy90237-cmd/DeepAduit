@@ -50,7 +50,8 @@ def annual_pair(app, source, template, loaded):
     if template:
         note += f"另填「{Path(template).name}」副本的空白账面字段。"
     client = None
-    if app.store and app.store.data.get("ai_enabled"):
+    local = getattr(app, "annual_local", False) is True
+    if not local and app.store and app.store.data.get("ai_enabled"):
         try:
             client = ai.DeepSeekClient.from_store(app.store)
         except (ai.AIError, settings.SettingsError):
@@ -88,6 +89,13 @@ def annual_pair(app, source, template, loaded):
                               lambda choices: ready(choices, "模型辅助匹配"), on_error=fallback)
         ready(excel_suggestions.local_choices(source), "本地建议")
 
+    if local and not template:
+        choices = excel_suggestions.local_choices(source)
+        if getattr(app, "annual_trial", False) is True and all(v[0] for v in choices.values()):
+            app.annual_requested = False
+            return agent_ui._annual_trial(app, source, choices)
+        ledger_chat._say(app, note)
+        return start("本地生成")
     ledger_chat._ask(app, note, options, start)
 
 

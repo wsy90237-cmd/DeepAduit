@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -73,10 +74,27 @@ class ReleaseGateTests(unittest.TestCase):
     def test_complete_native_selftest_passes(self):
         def simulated_target(args, **kwargs):
             report = Path(args[2].split('=', 1)[1])
+            if args[1] == '--gui-smoke':
+                report.write_text(json.dumps({'gui_ready': True}), encoding='utf-8')
+                return subprocess.CompletedProcess(args, 0)
             report.write_text(json.dumps({'version': __version__, 'product': APP_NAME,
+                                          'checks': [],
                                           'native_modules': dict.fromkeys(NATIVE_MODULES, True)}), encoding='utf-8')
         with patch('tools.build_release.subprocess.run', side_effect=simulated_target):
-            self.assertEqual(set(verify_native(self.path)['native_modules']), NATIVE_MODULES)
+            result = verify_native(self.path)
+            self.assertEqual(set(result['native_modules']), NATIVE_MODULES)
+            self.assertIn('gui_first_frame', result['checks'])
+
+    def test_successful_exit_without_gui_report_is_refused(self):
+        def simulated_target(args, **kwargs):
+            if args[1] == '--selftest':
+                Path(args[2].split('=', 1)[1]).write_text(json.dumps({
+                    'version': __version__, 'product': APP_NAME, 'checks': [],
+                    'native_modules': dict.fromkeys(NATIVE_MODULES, True)}), encoding='utf-8')
+            return subprocess.CompletedProcess(args, 0)
+        with patch('tools.build_release.subprocess.run', side_effect=simulated_target):
+            with self.assertRaisesRegex(RuntimeError, '未确认首帧'):
+                verify_native(self.path)
 
     def test_dirty_source_is_refused_before_compilation(self):
         with patch.object(build_release.sys, 'argv', ['build_release.py']), \
