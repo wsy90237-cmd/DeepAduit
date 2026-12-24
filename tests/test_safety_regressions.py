@@ -168,6 +168,7 @@ def fake_app():
         setattr(app, name, tk.StringVar(master=interpreter))
     app._invalidate_review = MethodType(gui.App._invalidate_review, app)
     app._pump = MethodType(gui.App._pump, app)
+    app._close_after_agent_when_idle = MethodType(gui.App._close_after_agent_when_idle, app)
     app._post = app.queue.put
     app._set_busy = lambda busy, text="": setattr(app, "busy", busy)
     app._finish_error = MethodType(gui.App._finish_error, app)

@@ -48,7 +48,7 @@ class LedgerRow:
 
 @dataclass(frozen=True)
 class JournalRow:
-    """鼎信诺序时账（凭证分录）一行；金额取原库，不做方向翻转。"""
+    """序时账（凭证分录）一行；金额取原始来源，不做方向翻转。"""
     month: int
     date: str
     voucher: str

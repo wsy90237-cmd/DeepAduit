@@ -11,7 +11,7 @@ from . import APP_NAME, __version__
 ASSETS = Path(__file__).with_name("assets")
 ICON_SIZES = (32, 48, 256)
 EXECUTABLE = f"{APP_NAME}.exe"
-WINDOW_TITLE = f"{APP_NAME} · 审计工作台"
+WINDOW_TITLE = APP_NAME
 AGENT_NAME = APP_NAME
 PACKAGE_FILES = ("launch.py", "启动Attesta.cmd", "Attesta-trial.cmd", "requirements.txt")
 
@@ -19,6 +19,7 @@ PACKAGE_FILES = ("launch.py", "启动Attesta.cmd", "Attesta-trial.cmd", "require
 # 避免打包脚本各写一份、Windows 属性页出现空白。
 COMPANY = "WSY"
 COPYRIGHT = "© WSY"
+DEVELOPMENT_CREDIT = f"{APP_NAME} 由 {COMPANY} 发起，OpenAI Codex 参与代码开发、审查与测试。"
 PRODUCT_NAME = APP_NAME
 FILE_DESCRIPTION = f"{APP_NAME} · 审计工作台"
 FOOTER_TEXT = f"{APP_NAME}  v{__version__} · {COPYRIGHT}"

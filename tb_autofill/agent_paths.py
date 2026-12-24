@@ -7,14 +7,21 @@ import stat
 _ROOT = r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|\\\\)"
 _PATH = re.compile(
     rf'"(?P<quoted>{_ROOT}[^"\r\n]+)"|“(?P<cn>{_ROOT}[^”\r\n]+)”|'
-    rf"(?P<bare>{_ROOT}[^\r\n\"“”，。；,;]*?\.(?:xlsx|xlsm)(?![a-z0-9.])|"
-    rf"{_ROOT}[^\r\n\"“”，。；,;]+)", re.I)
+    rf"(?P<bare>{_ROOT}[^\r\n\"“”，。；,;:]*?\.(?:xlsx|xlsm|xls)(?![a-z0-9.])|"
+    rf"{_ROOT}[^\r\n\"“”，。；,;]+?(?=$|[\r\n\"“”，。；,;]|\s+(?:{_ROOT}|(?:并|然后)?(?:自动)?匹配)))", re.I)
 _OUTPUT = re.compile(r"(?:结果|产物|副本)?\s*(?:另存到|保存到|导出到|输出到|存到|存回|保存位置)\s*[：:]?\s*$")
 _WORKBOOKS = {".xlsx", ".xlsm"}
 
 
 def local_paths(objective):
     """Return the path-free objective, proposed template source, and output location."""
+    cleaned, source, output = split_paths(objective)
+    if len(set(source)) > 1 or len(set(output)) > 1:
+        raise ValueError("识别到多个本地路径。请给出一个模板文件或目录，另一个路径用「保存到」注明。")
+    return cleaned, next(iter(source), None), next(iter(output), None)
+
+
+def split_paths(objective):
     source, output = [], []
     position = 0
     for match in _PATH.finditer(objective):
@@ -22,10 +29,7 @@ def local_paths(objective):
         destination = output if _OUTPUT.search(objective[position:match.start()]) else source
         destination.append(Path(raw))
         position = match.end()
-    if len(set(source)) > 1 or len(set(output)) > 1:
-        raise ValueError("识别到多个本地路径。请给出一个模板文件或目录，另一个路径用「保存到」注明。")
-    cleaned = without_paths(objective)
-    return cleaned, next(iter(source), None), next(iter(output), None)
+    return without_paths(objective), source, output
 
 
 def without_paths(text):

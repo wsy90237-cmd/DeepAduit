@@ -469,5 +469,23 @@ class TemplatePeriodTests(unittest.TestCase):
         self.assertEqual(scan.ending_periods, ((sheet.title, 2025, 12),))
 
 
+class TemplateContextTests(unittest.TestCase):
+    def test_period_and_subject_mismatches_are_actionable(self):
+        scan = SimpleNamespace(path=Path("甲公司TB.xlsx"), period_warning="模板截止日期与账套期间不同。",
+                               subject_names=("甲公司",))
+        issues = workbook.template_context_issues(scan, "乙公司")
+        self.assertTrue(any("模板截止日期" in item for item in issues))
+        self.assertTrue(any("模板表头主体" in item and "乙公司" in item for item in issues))
+
+    def test_matching_subject_is_not_reported(self):
+        scan = SimpleNamespace(path=Path("甲公司TB.xlsx"), period_warning="", subject_names=("甲公司",))
+        self.assertEqual(workbook.template_context_issues(scan, "甲公司"), [])
+
+    def test_filename_company_mismatch_is_reported_without_declared_subject(self):
+        scan = SimpleNamespace(path=Path("乙有限公司TB.xlsx"), period_warning="", subject_names=())
+        issues = workbook.template_context_issues(scan, "甲公司")
+        self.assertTrue(any("模板文件名" in item and "甲公司" in item for item in issues))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1021,7 +1021,7 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
             if not is_pl and any(_amount(getattr(line, key)) is None for key in ("opening", "debit", "credit", "ending")):
                 raise ValueError(f"科目 {line.code} 金额不完整，不能以零代替缺少的数据。")
     narrative = narrative or {}
-    materials = paper_materials.for_paper(index_no, name)
+    materials = paper_materials.for_paper(index_no, name, enterprise=rows[0].subject_id.startswith("excel-"))
     pending = paper_materials.pending(materials)
     consistent, gap = consistency(grouped, rows, is_pl=is_pl)
     has_detail = any(detail_rows(rows, account) != [account] for account in grouped)
@@ -1215,7 +1215,7 @@ def build_all(folder, *, subject_label, rows, resolve, papers=(), prepared_by=""
         build(path, paper=paper, subject_label=subject_label, rows=rows, resolve=resolve,
               prepared_by=prepared_by, reviewed_by=reviewed_by, when=when, procedures=procedures,
               accounts=accounts, journal=scoped or None, sampler=sampler, evidence_rows=evidence_rows)
-        materials = paper_materials.for_paper(index_no, name)
+        materials = paper_materials.for_paper(index_no, name, enterprise=accounts[0].subject_id.startswith("excel-"))
         pending = paper_materials.pending(materials)
         total = totals(accounts, presentation_direction(paper, accounts))
         produced.append({

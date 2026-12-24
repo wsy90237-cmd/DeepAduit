@@ -118,12 +118,18 @@ class AgentScenarioTests(unittest.TestCase):
             path.write_bytes(b"synthetic-paper")
             return path
 
+        def fake_balance_checks(_path, scan):
+            keys = {(field.sheet, field.period, field.basis)
+                    for field in scan.fields if field.measure == "balance"}
+            return [(sheet, period, basis, "借贷余额", ("B2", "B3"), Decimal("0"))
+                    for sheet, period, basis in sorted(keys)]
+
         paper_data = PaperData(rows=tuple(rows()), journal=JournalRows([
             JournalRow(12, "2026-12-31", "记-1", "1", "收到货款", "1001",
                        debit=Decimal("10"), credit=None)]))
 
         with patch.object(agent_tools.workbook, "write_results", side_effect=fake_write), \
-                patch.object(agent_tools.workbook, "tb_balance_checks", return_value=[]), \
+                patch.object(agent_tools.workbook, "tb_balance_checks", side_effect=fake_balance_checks), \
                 patch.object(agent_tools.workbook, "export_report",
                              side_effect=lambda path, *args, **kwargs: Path(path).write_text("pending")), \
                 patch.object(agent_tools.dxn, "read_paper_data", return_value=paper_data), \

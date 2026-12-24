@@ -128,21 +128,35 @@ class PaperUiTests(unittest.TestCase):
         dialog.children_tree.selection_set("1002")
         return dialog
 
-    def test_workspace_button_prepares_selected_workpaper_in_chat_without_api_key(self):
+    def test_workspace_button_starts_generic_paper_chat_without_api_key(self):
         def descendants(widget):
             for child in widget.winfo_children():
                 yield child
                 yield from descendants(child)
-        buttons = [widget for widget in descendants(self.app.pages["papers"])
-                   if isinstance(widget, gui.ttk.Button) and widget.cget("text") == "在审计对话中制作"]
-        self.assertEqual(len(buttons), 1)
+        more = next(widget for widget in descendants(self.app.pages["papers"])
+                    if isinstance(widget, gui.ttk.Menubutton) and widget.cget("text") == "更多")
         gui.workspace.navigate(self.app, "papers")
-        items = self.app.papers_tree.get_children()
-        cash = next(item for item in items if self.app.papers_tree.item(item, "values")[0] == "1-010")
-        self.app.papers_tree.selection_set(cash)
-        buttons[0].invoke()
+        more.nametowidget(str(more.cget("menu"))).invoke("在对话中制作底稿")
         self.assertEqual(self.app.active_page, "agent")
-        self.assertEqual(self.app.agent_input.get("1.0", "end-1c"), "制作 1-010 货币资金底稿")
+        self.assertEqual(self.app.agent_input.get("1.0", "end-1c"), "制作底稿")
+
+    def test_workspace_account_selection_shows_journal_below(self):
+        gui.workspace.navigate(self.app, "papers")
+        row = next(item for item in self.app.rows if item.code == "1002")
+        iid = next(key for key, item in self.app._account_by_iid.items() if item.code == "1002")
+        self.app.accounts_tree.selection_set(iid)
+        entry = JournalRow(3, "2026-03-05", "记-12", "1", "收到货款", "100201",
+                           Decimal(500), None, contra="应收账款")
+        with patch.object(gui.dxn, "read_journal", return_value=JournalRows([entry])), \
+                patch.object(gui.workspace.threading, "Thread",
+                             side_effect=lambda target, daemon: SimpleNamespace(start=target)), \
+                patch.object(self.app, "_post", side_effect=lambda action: action()):
+            gui.workspace._start_journal(self.app, row)
+        values = self.app.journal_tree.item(self.app.journal_tree.get_children()[0], "values")
+        self.assertEqual(values[4], "收到货款")
+        self.assertEqual(values[6], "500.00")
+        self.assertIn("1002 银行存款", self.app.journal_title.get())
+        self.assertIn("1 笔", self.app.journal_summary.get())
 
     def test_dialog_groups_report_items_and_shows_primary_and_direct_secondary(self):
         dialog = self.dialog()

@@ -40,7 +40,7 @@ def export_readiness(path, state):
     rows = "".join("<tr>" + "".join(f"<td>{escape(str(item[key]))}</td>" for key in ("item", "status", "detail")) + "</tr>"
                    for item in state["checks"])
     references = "".join(f"<li>{escape(title)}</li>" for title in state["reference_titles"]) or "<li>未选用</li>"
-    page = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>{APP_NAME} 报告准备清单</title>'
+    page = (f'<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>{APP_NAME} 报告准备清单</title>'
             '<style>body{font:15px system-ui;max-width:1100px;margin:40px auto;color:#291C13;padding:20px}'
             'h1{color:#B5520D}table{border-collapse:collapse;width:100%}td,th{border:1px solid #E7DCC8;padding:14px;text-align:left}'
             'th{background:#FBE7D3}.note{padding:16px;background:#fff6df}small{color:#746859}</style>'

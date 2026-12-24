@@ -13,23 +13,23 @@ from tkinter import font as tkfont
 from tkinter import ttk
 
 # ---------- 颜色令牌 ----------
-PAPER = "#FEFAEF"            # 取自品牌图的暖米色
-PAPER_DEEP = "#F2EBDD"
+PAPER = "#FAF9F5"
+PAPER_DEEP = "#EEECE5"
 SURFACE = "#FFFFFF"
-SURFACE_ALT = "#FCFAF4"
-INK = "#291C13"              # 品牌图近黑，不用纯黑
-INK_SOFT = "#3F332A"
-MUTED = "#746859"
-HAIRLINE = "#E7DCC8"
-HAIRLINE_STRONG = "#D6C7AC"
+SURFACE_ALT = "#F6F5F0"
+INK = "#292620"
+INK_SOFT = "#49443C"
+MUTED = "#625C52"
+HAIRLINE = "#E5E1D8"
+HAIRLINE_STRONG = "#CCC4B8"
 
-ACCENT = "#B5520D"           # 橙色操作色：白字 5.0:1、米色底 4.7:1
-ACCENT_DARK = "#97420A"
-ACCENT_SOFT = "#FBE7D3"
+ACCENT = "#A94D34"
+ACCENT_DARK = "#943F29"
+ACCENT_SOFT = "#F4E7DF"
 
-RAIL = "#FDFBF3"
-RAIL_HOVER = "#F5EEE1"
-RAIL_ACTIVE = "#FBE7D3"
+RAIL = "#F2F0E9"
+RAIL_HOVER = "#EAE7DF"
+RAIL_ACTIVE = "#E6E2D9"
 
 OK, WARN, BAD, INFO = "#2F7552", "#8D6414", "#A33A2F", "#3E5F7A"
 OK_SOFT, WARN_SOFT, BAD_SOFT, INFO_SOFT = "#EAF4EE", "#FBF1DD", "#FAE9E5", "#EBF1F7"
@@ -37,7 +37,7 @@ OK_SOFT, WARN_SOFT, BAD_SOFT, INFO_SOFT = "#EAF4EE", "#FBF1DD", "#FAE9E5", "#EBF
 STATUS = {"ok": OK, "warn": WARN, "bad": BAD, "info": INFO, "muted": MUTED}
 STATUS_SOFT = {"ok": OK_SOFT, "warn": WARN_SOFT, "bad": BAD_SOFT, "info": INFO_SOFT, "muted": PAPER_DEEP}
 
-ROW_HEIGHT = 30
+ROW_HEIGHT = 34
 
 _BODY = ("Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI")
 _DISPLAY = ("Noto Serif SC", "Source Han Serif SC", "思源宋体", "宋体", "Georgia", "Times New Roman")
@@ -56,8 +56,28 @@ def _pick(root, candidates):
     return next((name for name in candidates if name in available), candidates[0])
 
 
+def guard_window_timers(window):
+    """Cancel this window's Tk timers before Tkinter deletes their Python commands."""
+    if getattr(window, "_attesta_timer_guard", False):
+        return
+
+    def on_destroy(event):
+        if event.widget is not window:
+            return
+        commands = set(window._tclCommands or ())
+        for job in window.tk.splitlist(window.tk.call("after", "info")):
+            script, _kind = window.tk.splitlist(window.tk.call("after", "info", job))
+            if script in commands:
+                # destroy() will release the registered command itself.
+                window.tk.call("after", "cancel", job)
+
+    window.bind("<Destroy>", on_destroy, add="+")
+    window._attesta_timer_guard = True
+
+
 def install(root):
     """解析本机字体并安装 ttk 样式；重复调用只更新一次。"""
+    guard_window_timers(root)
     FAMILY["body"] = _pick(root, _BODY)
     FAMILY["display"] = _pick(root, _DISPLAY)
     FAMILY["latin"] = _pick(root, _LATIN)
@@ -72,7 +92,7 @@ def install(root):
         ("*TCombobox*Listbox.selectForeground", INK),
         ("*TCombobox*Listbox.borderWidth", 1),
         ("*TCombobox*Listbox.highlightThickness", 0),
-        ("*TCombobox*Listbox.font", (FAMILY["body"], 9)),
+        ("*TCombobox*Listbox.font", (FAMILY["body"], 11)),
         ("*Listbox.background", SURFACE),
         ("*Listbox.foreground", INK),
         ("*Listbox.selectBackground", ACCENT_SOFT),
@@ -88,16 +108,16 @@ def install(root):
             continue
     style = ttk.Style(root)
     style.theme_use("clam")
-    style.configure(".", font=(FAMILY["body"], 9), background=PAPER, foreground=INK)
+    style.configure(".", font=(FAMILY["body"], 11), background=PAPER, foreground=INK)
     style.configure("TFrame", background=PAPER)
     style.configure("TLabel", background=PAPER, foreground=INK)
     style.configure("Card.TFrame", background=SURFACE)
     style.configure("Card.TLabel", background=SURFACE, foreground=MUTED)
     style.configure("Card.TRadiobutton", background=SURFACE, foreground=INK, focuscolor=SURFACE,
-                    font=(FAMILY["body"], 9))
+                    font=(FAMILY["body"], 11))
     style.map("Card.TRadiobutton", background=[("active", SURFACE)])
     style.configure("Card.TCheckbutton", background=SURFACE, foreground=INK, focuscolor=SURFACE,
-                    font=(FAMILY["body"], 9))
+                    font=(FAMILY["body"], 11))
     style.map("Card.TCheckbutton", background=[("active", SURFACE)])
     style.configure("TEntry", fieldbackground=SURFACE, bordercolor=HAIRLINE, lightcolor=HAIRLINE,
                     darkcolor=HAIRLINE, insertcolor=INK, padding=6, relief="flat")
@@ -114,34 +134,34 @@ def install(root):
     style.configure("TButton", background=SURFACE, foreground=INK, borderwidth=1,
                     bordercolor=HAIRLINE, lightcolor=HAIRLINE, darkcolor=HAIRLINE,
                     focusthickness=1, focuscolor=ACCENT, padding=(12, 6), relief="flat",
-                    font=(FAMILY["body"], 9))
+                    font=(FAMILY["body"], 11))
     style.map("TButton",
               background=[("pressed", PAPER_DEEP), ("active", SURFACE_ALT)],
               bordercolor=[("active", HAIRLINE_STRONG)],
               foreground=[("disabled", MUTED)])
     style.configure("TMenubutton", background=SURFACE, foreground=INK, borderwidth=1,
                     bordercolor=HAIRLINE, lightcolor=HAIRLINE, darkcolor=HAIRLINE, arrowcolor=MUTED,
-                    padding=(10, 6), relief="flat", font=(FAMILY["body"], 9))
+                    padding=(10, 6), relief="flat", font=(FAMILY["body"], 11))
     style.map("TMenubutton", background=[("active", SURFACE_ALT)], bordercolor=[("active", HAIRLINE_STRONG)])
     style.configure("Accent.TButton", background=ACCENT, foreground="#FFFFFF", borderwidth=0,
-                    padding=(16, 8), font=(FAMILY["body"], 9))
+                    padding=(16, 8), font=(FAMILY["body"], 11))
     style.map("Accent.TButton", background=[("pressed", ACCENT_DARK), ("active", ACCENT_DARK)],
               foreground=[("disabled", "#E7C3B4")])
     style.configure("Ghost.TButton", background=SURFACE, foreground=ACCENT, borderwidth=0,
                     padding=(8, 4))
     style.map("Ghost.TButton", background=[("active", ACCENT_SOFT)], foreground=[("disabled", MUTED)])
-    style.configure("Quiet.TButton", background=PAPER, foreground=MUTED, borderwidth=0,
-                    padding=(8, 4))
+    style.configure("Quiet.TButton", background=PAPER, foreground=INK_SOFT, borderwidth=0,
+                    padding=(10, 6))
     style.map("Quiet.TButton", background=[("active", PAPER_DEEP)], foreground=[("active", INK)])
     # 卡片（白底）里的轻按钮：底色跟卡片一致，不出现纸色色块。
-    style.configure("CardQuiet.TButton", background=SURFACE, foreground=MUTED, borderwidth=0,
-                    padding=(8, 4), focuscolor=SURFACE, focusthickness=0)
+    style.configure("CardQuiet.TButton", background=SURFACE, foreground=INK_SOFT, borderwidth=0,
+                    padding=(10, 6))
     style.map("CardQuiet.TButton", background=[("active", SURFACE_ALT)], foreground=[("active", INK)])
     style.configure("Treeview", background=SURFACE, fieldbackground=SURFACE, foreground=INK,
-                    borderwidth=0, rowheight=px(root, ROW_HEIGHT), font=(FAMILY["body"], 9))
+                    borderwidth=0, rowheight=px(root, ROW_HEIGHT), font=(FAMILY["body"], 11))
     style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
     style.configure("Treeview.Heading", background=SURFACE, foreground=MUTED, relief="flat",
-                    font=(FAMILY["body"], 8, "bold"), padding=(8, 8))
+                    font=(FAMILY["body"], 10, "bold"), padding=(8, 8))
     style.map("Treeview.Heading", background=[("active", SURFACE_ALT)])
     style.map("Treeview", background=[("selected", ACCENT_SOFT)], foreground=[("selected", INK)])
     # clam 自带的槽色与箭头会盖掉 troughcolor，这里显式声明，滚动条才和纸面一致。
@@ -158,7 +178,27 @@ def install(root):
 
 
 def font(size=9, *, weight="normal", family="body"):
-    return (FAMILY[family], size, weight)
+    return (FAMILY[family], max(10, size), weight)
+
+
+def grid_tree(tree, parent, *, horizontal=False):
+    parent.columnconfigure(0, weight=1)
+    parent.rowconfigure(0, weight=1)
+    tree.grid(row=0, column=0, sticky="nsew")
+    vertical = ttk.Scrollbar(parent, orient="vertical", command=tree.yview)
+    vertical.grid(row=0, column=1, sticky="ns")
+    def sync(scroll, first, last):
+        scroll.set(first, last)
+        if float(first) == 0 and float(last) == 1:
+            scroll.grid_remove()
+        elif not scroll.winfo_manager():
+            scroll.grid()
+
+    tree.configure(yscrollcommand=lambda a, b: sync(vertical, a, b))
+    if horizontal:
+        bar = ttk.Scrollbar(parent, orient="horizontal", command=tree.xview)
+        bar.grid(row=1, column=0, sticky="ew")
+        tree.configure(xscrollcommand=lambda a, b: sync(bar, a, b))
 
 
 # ---------- 分辨率 / 缩放适配 ----------
@@ -228,6 +268,7 @@ def fit_window(window, width, height, *, min_width=0, min_height=0, margin=12, f
     这里以工作区为上界，同时把 minsize 一并收紧。fit_content=True 时按内容收紧高度，
     避免表单类对话框下方留一大片空白。
     """
+    guard_window_timers(window)
     area_w, area_h = work_area(window)
     limit_w, limit_h = max(320, area_w - margin * 2), max(240, area_h - margin * 2)
     final_w = min(max(px(window, width), 320), limit_w)
@@ -501,10 +542,13 @@ class StatTile(tk.Frame):
 # 图标按 24×24 网格写成折线，画在 Canvas 上随 DPI 缩放；不依赖图片文件或 emoji 字体。
 ICONS = {
     "tb": [[(3, 10), (12, 3), (21, 10), (21, 20), (15, 20), (15, 14), (9, 14), (9, 20), (3, 20), (3, 10)]],
-    "agent": [[(12, 3), (12, 8)], [(12, 16), (12, 21)], [(3, 12), (8, 12)], [(16, 12), (21, 12)],
-              [(6.5, 6.5), (9, 9)], [(15, 15), (17.5, 17.5)], [(6.5, 17.5), (9, 15)], [(15, 9), (17.5, 6.5)]],
-    "papers": [[(6, 3), (14, 3), (18, 7), (18, 21), (6, 21), (6, 3)], [(14, 3), (14, 7), (18, 7)],
-               [(9, 12), (15, 12)], [(9, 16), (15, 16)]],
+    "agent": [[(3, 5), (21, 5), (21, 17), (10, 17), (5, 21), (5, 17), (3, 17), (3, 5)]],
+    "papers": [[(3, 4), (21, 4), (21, 20), (3, 20), (3, 4)], [(3, 9), (21, 9)],
+               [(3, 14.5), (21, 14.5)], [(10, 9), (10, 20)]],
+    "plus": [[(12, 4), (12, 20)], [(4, 12), (20, 12)]],
+    "send": [[(12, 20), (12, 4)], [(5, 11), (12, 4), (19, 11)]],
+    "folder": [[(2, 5), (10, 5), (12, 8), (22, 8), (22, 19), (2, 19), (2, 5)]],
+    "panel": [[(3, 4), (21, 4), (21, 20), (3, 20), (3, 4)], [(10, 4), (10, 20)]],
     "notes": [[(5, 4), (19, 4), (19, 20), (5, 20), (5, 4)], [(9, 4), (9, 20)], [(12, 9), (16, 9)],
               [(12, 13), (16, 13)]],
     "report": [[(4, 20), (20, 20)], [(7, 20), (7, 13)], [(12, 20), (12, 7)], [(17, 20), (17, 11)]],
@@ -536,6 +580,40 @@ def rounded_rect(canvas, x1, y1, x2, y2, radius, **options):
               x2, y2 - radius, x2, y2, x2 - radius, y2, x1 + radius, y2,
               x1, y2, x1, y2 - radius, x1, y1 + radius, x1, y1)
     return canvas.create_polygon(points, smooth=True, splinesteps=12, **options)
+
+
+class Action(tk.Canvas):
+    """可键盘操作的紧凑圆角按钮。"""
+
+    def __init__(self, parent, text, command, *, icon="", primary=False, quiet=False):
+        label_font = font(10)
+        height = px(parent, 34)
+        size = px(parent, 17 if text else 21) if icon else 0
+        left = px(parent, 13) if text else (height - size) / 2
+        offset = left + size + (px(parent, 7) if icon else 0)
+        width = offset + tkfont.Font(root=parent, font=label_font).measure(text) + left if text else height
+        super().__init__(parent, width=width, height=height, bg=parent.cget("bg"), bd=0,
+                         highlightthickness=0, cursor="hand2", takefocus=1)
+        self.command = command
+        base = ACCENT if primary else parent.cget("bg") if quiet else SURFACE
+        edge = "" if primary or quiet else HAIRLINE
+        ink = SURFACE if primary else INK_SOFT
+        shape = rounded_rect(self, 1, 1, width - 1, height - 1, px(self, 10) if primary else height / 2,
+                             fill=base, outline=edge)
+        if icon:
+            draw_icon(self, icon, left, (height - size) / 2, size, ink if primary or quiet else ACCENT)
+        if text:
+            self.create_text(offset, height / 2, text=text, anchor="w", font=label_font, fill=ink)
+        self.bind("<Enter>", lambda e: self.itemconfigure(shape, fill=ACCENT_DARK if primary else PAPER_DEEP))
+        self.bind("<Leave>", lambda e: self.itemconfigure(shape, fill=base))
+        self.bind("<FocusIn>", lambda e: self.itemconfigure(shape, outline=INK))
+        self.bind("<FocusOut>", lambda e: self.itemconfigure(shape, outline=edge))
+        for event in ("<ButtonRelease-1>", "<Return>", "<space>"):
+            self.bind(event, lambda e: self.invoke())
+
+    def invoke(self):
+        if self.cget("state") != "disabled":
+            return self.command()
 
 
 class Pill(tk.Label):

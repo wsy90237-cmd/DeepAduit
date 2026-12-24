@@ -1,16 +1,16 @@
-"""鼎信诺 → 用户模板填列与复核。"""
+"""鼎信诺或企业 Excel → 用户模板填列与复核。"""
 
 __version__ = "0.9.0"
 APP_NAME = "Attesta"
 
 # 业务模块单一清单：原生编译门槛与离线自检都从这里取，避免两处清单漂移。
 PRODUCT_MODULES = (
-    'auto_project', 'auto_intake_ui',
+    'auto_project', 'auto_intake_ui', 'excel_source', 'excel_ui',
     "ai", "analysis", "audit_index", "auditlog", "brand", "connections", "dialogs", "dxn", "dxn_paper",
     "dxn_programs", "dxn_templates", "fields", "gui", "knowledge", "knowledge_ui", "layout", "matching",
     "models", "paper_materials", "paper_pack", "paper_sheets", "papers", "reporting", "sampling", "settings",
-    "skills", "theme", "workbook", "workflow", "workspace", "netdiag",
-    "agent", "agent_checkpoints", "agent_paths", "agent_tools", "agent_ui",
+    "skills", "tb_review", "theme", "workbook", "workflow", "workspace", "netdiag",
+    "agent", "agent_checkpoints", "agent_paths", "agent_tools", "agent_ui", "ledger_chat", "file_drop",
     "bank_evidence", "bank_evidence_ui", "bank_listing", "evidence_draft", "evidence_ownership", "evidence_project",
     "evidence_ui", "pdf_text",
 )

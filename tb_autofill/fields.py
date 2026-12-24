@@ -112,8 +112,14 @@ def _neighbour_text(workbook, sheet, cell, message):
     return ""
 
 
-def _find_units(workbook, sheets=None):
+def _find_units(workbook, sheets=None, *, tolerate_unresolved=False):
+    """识别模板声明的金额单位。
+
+    自动识别时，无法解析的单位公式必须阻断；用户显式选择单位时，只允许在
+    模板完全没有可识别单位的情况下兜底，不能覆盖模板已经声明的单位。
+    """
     units = set()
+    unresolved = False
     for sheet in workbook.worksheets if sheets is None else sheets:
         if _scan_bounds(sheet)[2]:
             continue
@@ -125,17 +131,26 @@ def _find_units(workbook, sheets=None):
             resolved = _unit_text(workbook, sheet, cell.value)
             if isinstance(resolved, _UnresolvedText):
                 if UNIT_LABEL.search(text_key(resolved.hint)):
+                    if tolerate_unresolved:
+                        unresolved = True
+                        continue
                     raise ValueError(message)
                 continue
             text = text_key(resolved)
             label = UNIT_LABEL.search(text)
             if not label:
                 continue
-            value = text[label.end():] or _neighbour_text(workbook, sheet, cell, message)
+            try:
+                value = text[label.end():] or _neighbour_text(workbook, sheet, cell, message)
+            except ValueError:
+                if tolerate_unresolved:
+                    unresolved = True
+                    continue
+                raise
             found = re.fullmatch(r"(?:人民币)?[（(]?(亿元|万元|千元|元)[）)]?", value)
             if found:
                 units.add(found[1])
-    return units
+    return units, unresolved
 
 
 def _period(text):
@@ -468,15 +483,25 @@ def scan_template(path, periods=("ending",), unit="自动"):
         if re.search(r"合并|抵消", text_key(path.stem)):
             warnings.append("合并或抵消底稿不能使用单体账套自动填列，已跳过。")
             sheets = []
+        if unit != "自动" and unit not in UNITS:
+            raise ValueError("请选择有效的金额单位")
+        found_units, unresolved_unit = _find_units(
+            workbook, sheets, tolerate_unresolved=(unit != "自动"))
+        if len(found_units) > 1:
+            raise ValueError("模板内识别到多种金额单位，请拆分模板或统一单位后重试。")
         if unit == "自动":
-            found_units = _find_units(workbook, sheets)
-            if len(found_units) > 1:
-                raise ValueError("模板内识别到多种金额单位，请在界面明确选择输出单位，或统一模板单位后重试。")
             unit = next(iter(found_units), "元")
             if not found_units:
                 warnings.append("未识别到金额单位，当前按元；请在预览前核对并可手动改选单位。")
-        if unit not in UNITS:
-            raise ValueError("请选择有效的金额单位")
+        elif found_units:
+            detected = next(iter(found_units))
+            if detected != unit:
+                raise ValueError(f"模板声明金额单位为{detected}，不能按{unit}写入；"
+                                 f"请统一模板单位或改选{detected}。")
+        elif unresolved_unit:
+            warnings.append(f"模板金额单位公式无法解析，已按手动选择的{unit}处理；请核对模板单位。")
+        else:
+            warnings.append(f"模板未识别到金额单位，已按手动选择的{unit}处理；请核对模板单位。")
         for sheet in sheets:
             strict_tb = sheet in tb_sheets
             scan_row_limit, scan_col_limit, auxiliary = _scan_bounds(sheet)

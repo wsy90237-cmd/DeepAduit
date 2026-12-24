@@ -20,6 +20,13 @@ def target(label="库存现金", **kwargs):
 
 
 class MatchingTests(unittest.TestCase):
+    def test_claim_prefixes_find_all_descendants_in_any_order(self):
+        claims = [resolve_match(target(cell=f"D{number}"), [row(code)])
+                  for number, code in enumerate(("100102", "1002", "100101", "1001"), 1)]
+        claims.append(resolve_match(target(sheet="其他"), [row("1001")]))
+        self.assertEqual([item.status for item in validate_claims(claims)],
+                         ["duplicate", "matched", "duplicate", "duplicate", "matched"])
+
     def test_missing_receivable_parent_never_falls_back_to_payable_customer(self):
         field=target('甲公司',parent='应收账款',statement='balance_sheet')
         wrong=row('220201','甲公司',path='应付账款/甲公司',direction='贷',level=2,ending=Decimal(100))

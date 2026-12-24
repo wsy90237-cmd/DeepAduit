@@ -250,6 +250,14 @@ class WorkflowReadinessTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 workflow.export_readiness(path, state)
 
+    def test_readiness_export_renders_product_name_instead_of_template_literal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "readiness.html"
+            workflow.export_readiness(path, workflow.readiness([], []))
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("{APP_NAME}", text)
+            self.assertIn(f"<title>{workflow.APP_NAME} 报告准备清单</title>", text)
+
 
 if __name__ == "__main__":
     unittest.main()

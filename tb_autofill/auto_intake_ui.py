@@ -27,15 +27,41 @@ class Intake:
     def status(self, text):
         self.app.intake_status.set(text)
 
-    def agent_brief(self):
+    def show_report(self, show, *, details=False):
         if not self.current():
-            return '项目已切换，请重新打开当前项目资料。'
+            raise ValueError('项目已切换，请重新打开当前项目资料。')
+        title = '自动收件' if details else '银行核对任务单'
         heading = f'{self.subject.label} · 银行存款核对（本机）\n'
         if not self.approval:
-            return heading + '请先读取账套、在审计对话中复核 TB，再确认银行核对范围。'
-        if self.running or self.finished != (intake.inventory(self.directories), self.approval):
-            return heading + '资料正在等待扫描或重新核对，请稍后重新打开任务单。'
-        return heading + '以下为最近一次本机核对的结果，不代表审计结论。\n\n' + '\n'.join(self.notes)
+            message = '请先读取账套、在审计对话中复核 TB，再确认银行核对范围。'
+            if details and not self.running and self.finished == (intake.inventory(self.directories), None):
+                message += '\n\n未确认范围，仅供排查收件问题。\n' + '\n'.join(self.notes)
+            return show(title, heading + message)
+        approval, data = self.approval, self.data
+        waiting = '资料正在等待扫描或重新核对，请稍后重新打开任务单。'
+        if self.running or not self.finished:
+            return show(title, heading + waiting)
+
+        def ready(valid):
+            if not self.current() or self.approval != approval or self.data is not data:
+                return
+            try:
+                valid = valid and self.app.scan is self.confirmed_scan and draft.source_key(self.app) == approval[0]
+            except (ValueError, OSError):
+                valid = False
+            if not valid:
+                self.invalidate()
+                return show(title, heading + '账套或 TB 已变化，请重新确认银行核对范围。')
+            if self.finished != (intake.inventory(self.directories), approval):
+                return show(title, heading + waiting)
+            show(title, heading + '以下为最近一次本机核对的结果，不代表审计结论。\n\n' + '\n'.join(self.notes))
+
+        self.app._async('核验银行核对来源', lambda: dxn.validate_paper_data_source(data), ready)
+
+    def invalidate(self):
+        self.approval = self.finished = None
+        self.restore_attempt = self.app.scan
+        self.status('账套或 TB 已变化，请重新确认银行核对范围。')
 
     def start(self):
         self.status(f'公司资料夹：{self.store.root}。放入资料后自动识别；确认银行核对范围后可查看核对结果。')
@@ -116,9 +142,7 @@ class Intake:
             except (OSError, ValueError):
                 valid = False
             if not valid:
-                self.approval = None
-                self.finished = None
-                self.status('账套或 TB 已变化，请重新确认银行核对范围。')
+                self.invalidate()
                 return
         if self.finished == (entries, approval):
             return
@@ -142,17 +166,19 @@ class Intake:
             try:
                 if not self.current() or approval != self.approval or entries != intake.inventory(self.directories):
                     return
-                if approval and (not self.app.scan or draft.source_key(self.app) != approval[0]):
-                    self.approval = None
-                    raise ValueError('TB 已变化，请重新确认银行核对范围。')
+                if approval and confirmed_data is not self.data:
+                    return
+                if approval and (self.app.scan is not self.confirmed_scan or draft.source_key(self.app) != approval[0]):
+                    self.invalidate()
+                    return
                 if error:
-                    self.approval = None
                     raise ValueError(error)
                 self.notes = notes or ['没有待核异常。']
                 self.finished = (entries, approval)
                 heading = '银行资料已核对' if approval else '待确认银行核对范围'
                 self.status(f'{heading} · 已扫描 {len(entries)} 个文件。' + (' '+notes[0] if notes else ''))
             except Exception as exc:
+                self.invalidate()
                 self.notes = [str(exc)]
                 self.status(f'银行资料待复核：{exc}')
             finally:

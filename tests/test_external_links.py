@@ -56,7 +56,7 @@ class ExternalLinkTests(unittest.TestCase):
             source=Path(folder)/'source.xlsx';source.write_bytes(b'synthetic-original')
             output=Path(folder)/'output.xlsx'
             field=TargetField('Sheet1','A1','库存现金','ending')
-            scan=SimpleNamespace(path=source,digest='hash')
+            scan=SimpleNamespace(path=source,digest='hash',fields=())
             active=Mock();active.ReadOnly=True;active.FileFormat=51
             active.Worksheets.return_value.Cells.return_value.HasFormula=False
             def save_as(*args,**kwargs):active.ReadOnly=False

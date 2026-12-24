@@ -32,7 +32,9 @@ class InferScopeTests(unittest.TestCase):
                 ("生成 TB，底稿已经有了", (("tb",), ())),
                 ("复核 TB 并制作货币资金底稿", (("tb", "papers"), ("1-010",))),
                 ("查看余额后生成货币资金底稿", (("papers",), ("1-010",))),
+                ("做货币资金底稿，别导出固定资产", (("papers",), ("1-010",))),
                 ("列出可做的底稿", ((), ())),
+                ("货币资金底稿怎么做？", ((), ())),
                 ("货币资金期末余额多少？", ((), ()))):
             with self.subTest(text=text):
                 self.assertEqual(agent_ui._infer_request(text, ()), expected)
@@ -40,6 +42,8 @@ class InferScopeTests(unittest.TestCase):
     def test_index_next_to_chinese_and_multiple_indexes(self):
         self.assertEqual(agent_ui._infer_request("做货币资金1-010和1-050底稿，1-010 重点看", ()),
                          (("papers",), ("1-010", "1-050")))
+        self.assertEqual(agent_ui._infer_request("做预收账款、1-010、固定资产和2-080底稿", ()),
+                         (("papers",), ("2-080", "1-010", "1-280")))
 
     def test_phone_like_numbers_are_not_indexes(self):
         self.assertEqual(agent_ui._infer_report_indexes("电话 021-12345678"), [])
@@ -66,6 +70,269 @@ def _noop(context, arguments, runtime):
     return {"ok": True, "summary": "已读取"}
 
 
+
+@unittest.skipIf(agent_ui is None, "需要 tkinter")
+class SendIntentRoutingTests(unittest.TestCase):
+    """走真实 `_send` 入口的意图分流。不启动模型、不写底稿文件。"""
+
+    def setUp(self):
+        self.messages = []
+        self.starts = []
+        self.app = SimpleNamespace(
+            agent_running=False,
+            busy=False,
+            agent_input=self._Input(),
+            agent_question_submit=None,
+            agent_prompt_active=None,
+            rows=(SimpleNamespace(level=1, name="预收账款"),),
+            loaded_subject=object(),
+            agent_paper_request=None,
+            _context_revision=1,
+            paper_library=(),
+            agent_state_var=SimpleNamespace(set=lambda _value: None),
+            store=SimpleNamespace(has_key=True, data={"ai_enabled": True}),
+        )
+        self.append_patch = patch.object(agent_ui, "_append_message", self._append)
+        self.start_patch = patch.object(agent_ui, "_start_with_template", self._start)
+        self.append_patch.start()
+        self.start_patch.start()
+
+    def tearDown(self):
+        self.append_patch.stop()
+        self.start_patch.stop()
+
+    class _Input:
+        def __init__(self):
+            self.value = ""
+
+        def get(self, *_args):
+            return self.value
+
+        def delete(self, *_args):
+            self.value = ""
+
+    def _append(self, app, role, text):
+        self.messages.append((role, text))
+
+    def _start(self, app, objective, stages, indexes, selected, output, *, chat_user=""):
+        self.starts.append({
+            "objective": objective,
+            "chat_user": chat_user,
+            "stages": stages,
+            "indexes": tuple(indexes),
+            "registry": agent_tools.build_registry(include_papers="papers" in stages,
+                                                   include_tb="tb" in stages),
+        })
+
+    def _send(self, text):
+        self.app.agent_input.value = text
+        agent_ui._send(self.app)
+
+    def _last_agent(self):
+        agents = [text for role, text in self.messages if role == "agent"]
+        return agents[-1] if agents else ""
+
+    def test_bare_project_asks_once_then_making_includes_prepare(self):
+        cases = (("预收账款", "2-080"), ("2-080", "2-080"), ("货币资金", "1-010"))
+        for text, index in cases:
+            with self.subTest(text=text):
+                self.messages.clear()
+                self.starts.clear()
+                self.app.agent_paper_request = None
+                self._send(text)
+                self.assertEqual(self.starts, [])
+                self.assertIn(index, self._last_agent())
+                self.assertEqual(self.app.agent_paper_request[2], (index,))
+                self.assertEqual(self.app.agent_paper_request[3], "confirm")
+                self._send("做这一册")
+                self.assertEqual(len(self.starts), 1, self.starts)
+                started = self.starts[0]
+                self.assertIn("papers", started["stages"])
+                self.assertEqual(started["indexes"], (index,))
+                self.assertIn("prepare_workpaper", started["registry"].specs)
+                self.assertIsNone(self.app.agent_paper_request)
+
+    def test_yushou_then_export_enters_2_080(self):
+        self._send("预收账款")
+        self.assertEqual(self.starts, [])
+        self._send("你先导出再说")
+        self.assertEqual(len(self.starts), 1, self.starts)
+        started = self.starts[0]
+        self.assertIn("papers", started["stages"])
+        self.assertEqual(started["indexes"], ("2-080",))
+        self.assertIn("prepare_workpaper", started["registry"].specs)
+        self.assertNotIn("想做哪一册", self._last_agent())
+
+    def test_yushou_balance_stays_readonly(self):
+        self._send("预收账款余额多少")
+        self.assertEqual(len(self.starts), 1, self.starts)
+        started = self.starts[0]
+        self.assertEqual(started["stages"], ())
+        self.assertEqual(started["indexes"], ())
+        self.assertNotIn("prepare_workpaper", started["registry"].specs)
+        self.assertIsNone(self.app.agent_paper_request)
+
+    def test_look_balance_after_confirm_keeps_subject(self):
+        for follow in ("只看余额", "看一下余额", "只看数据", "不用做", "不要导出", "别导出",
+                       "只看余额，不要导出"):
+            with self.subTest(follow=follow):
+                self.messages.clear()
+                self.starts.clear()
+                self.app.agent_paper_request = None
+                self._send("预收账款")
+                self.assertEqual(self.starts, [])
+                self._send(follow)
+                self.assertEqual(len(self.starts), 1, self.starts)
+                started = self.starts[0]
+                self.assertEqual(started["stages"], ())
+                self.assertEqual(started["indexes"], ("2-080",))
+                self.assertIn("2-080", started["objective"])
+                self.assertIn("预收款项", started["objective"])
+                self.assertIn(follow, started["objective"])
+                self.assertNotIn("制作", started["objective"])
+                self.assertNotIn("prepare_workpaper", started["registry"].specs)
+                self.assertIsNone(self.app.agent_paper_request)
+
+    def test_look_balance_after_confirm_keeps_all_subjects(self):
+        self._send("货币资金、预收账款")
+        self.assertEqual(self.starts, [])
+        self.assertEqual(self.app.agent_paper_request[2], ("1-010", "2-080"))
+        self._send("只看余额")
+        self.assertEqual(len(self.starts), 1, self.starts)
+        started = self.starts[0]
+        self.assertEqual(started["stages"], ())
+        self.assertEqual(started["indexes"], ("1-010", "2-080"))
+        self.assertIn("1-010", started["objective"])
+        self.assertIn("2-080", started["objective"])
+        self.assertNotIn("prepare_workpaper", started["registry"].specs)
+
+    def test_all_without_scope_asks_and_does_not_make_papers(self):
+        for text in ("所有的", "全部", "全部都做"):
+            with self.subTest(text=text):
+                self.messages.clear()
+                self.starts.clear()
+                self.app.agent_paper_request = None
+                self._send(text)
+                self.assertEqual(self.starts, [])
+                self.assertIn("不能把整套账都出成底稿", self._last_agent())
+
+    def test_make_yushou_workpaper_is_2_080_without_which_booklet(self):
+        self._send("做预收账款底稿")
+        self.assertEqual(len(self.starts), 1, self.starts)
+        started = self.starts[0]
+        self.assertEqual(started["stages"], ("papers",))
+        self.assertEqual(started["indexes"], ("2-080",))
+        self.assertIn("prepare_workpaper", started["registry"].specs)
+        self.assertFalse(any("想做哪一册" in text for role, text in self.messages))
+
+    def test_which_followup_accepts_alias(self):
+        self._send("制作底稿")
+        self._send("预收账款")
+        self.assertEqual(len(self.starts), 1, self.starts)
+        started = self.starts[0]
+        self.assertEqual(started["indexes"], ("2-080",))
+        self.assertIn("papers", started["stages"])
+
+    def test_all_during_which_does_not_export_library(self):
+        self._send("制作底稿")
+        self._send("所有的")
+        self.assertEqual(self.starts, [])
+        self.assertIn("不能把整套账都出成底稿", self._last_agent())
+        self.assertIsNotNone(self.app.agent_paper_request)
+
+    def test_which_followup_accepts_natural_mixed_project_answer(self):
+        self._send("帮我做个底稿?")
+        self.assertEqual(self.starts, [])
+        self.assertIn("想做哪一册", self._last_agent())
+        self._send("那就货币资金吧、2-080")
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.starts[0]["stages"], ("papers",))
+        self.assertEqual(self.starts[0]["indexes"], ("1-010", "2-080"))
+        self.assertEqual(self.starts[0]["chat_user"], "那就货币资金吧、2-080")
+        self.assertIsNone(self.app.agent_paper_request)
+
+    def test_which_cancel_and_read_only_interruption_do_not_make_papers(self):
+        self._send("帮我做个底稿?")
+        self._send("货币资金余额多少？")
+        self.assertEqual(self.starts[0]["stages"], ())
+        self.assertIsNotNone(self.app.agent_paper_request)
+        self._send("算了")
+        self.assertEqual(len(self.starts), 1)
+        self.assertIsNone(self.app.agent_paper_request)
+        self._send("货币资金吧")
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.app.agent_paper_request[3], "confirm")
+
+    def test_pending_scope_cannot_cross_projects_or_revisions(self):
+        for change in ("loaded_subject", "_context_revision"):
+            with self.subTest(change=change):
+                self._send("帮我做个底稿?")
+                setattr(self.app, change, object())
+                self._send("货币资金吧")
+                self.assertEqual(self.starts, [])
+                self.assertEqual(self.app.agent_paper_request[3], "confirm")
+                self.app.agent_paper_request = None
+
+    def test_chat_history_is_dropped_on_project_or_revision_change(self):
+        for change in ("loaded_subject", "_context_revision"):
+            with self.subTest(change=change):
+                old_key = agent_ui._conversation_key(self.app)
+                agent_ui._remember_chat_turn(self.app, "余额是多少？", "两个一级科目。")
+                self.assertEqual(agent_ui._chat_history_for(self.app, old_key),
+                                 [("余额是多少？", "两个一级科目。")])
+                setattr(self.app, change, object())
+                self.assertEqual(agent_ui._chat_history_for(self.app, agent_ui._conversation_key(self.app)), [])
+                self.assertEqual(agent_ui._chat_history_for(self.app, old_key), [])
+
+    def test_detail_contra_and_cost_accounts_stay_readonly_when_bare(self):
+        for text in ("制造费用", "坏账准备", "原材料", "累计折旧", "子公司", "库存现金"):
+            with self.subTest(text=text):
+                self.messages.clear()
+                self.starts.clear()
+                self.app.agent_paper_request = None
+                self._send(text)
+                self.assertEqual(len(self.starts), 1, self.starts)
+                started = self.starts[0]
+                self.assertEqual(started["stages"], ())
+                self.assertNotIn("prepare_workpaper", started["registry"].specs)
+                self.assertFalse(any("做这一册，还是只看余额" in msg for _role, msg in self.messages))
+
+    def test_explicit_make_still_maps_detail_account_to_booklet(self):
+        self._send("做制造费用底稿")
+        self.assertEqual(len(self.starts), 1, self.starts)
+        started = self.starts[0]
+        self.assertIn("papers", started["stages"])
+        self.assertEqual(started["indexes"], ("1-150",))
+        self.assertIn("prepare_workpaper", started["registry"].specs)
+
+    def test_synonym_l1_and_line_name_still_ask_confirm(self):
+        for text, index in (("预收账款", "2-080"), ("预付账款", "1-090"), ("货币资金", "1-010"),
+                            ("预收款项", "2-080")):
+            with self.subTest(text=text):
+                self.messages.clear()
+                self.starts.clear()
+                self.app.agent_paper_request = None
+                self._send(text)
+                self.assertEqual(self.starts, [])
+                self.assertIn(index, self._last_agent())
+                self.assertEqual(self.app.agent_paper_request[2], (index,))
+
+    def test_named_confirmation_accepts_short_answers_and_typo(self):
+        for answer in ("好的", "是的", "做这一测", "只看余额", "不要"):
+            with self.subTest(answer=answer):
+                self.starts.clear()
+                self._send("货币资金")
+                self.assertIn("货币资金", self._last_agent())
+                self._send(answer)
+                self.assertIsNone(self.app.agent_paper_request)
+                if answer == "不要":
+                    self.assertFalse(self.starts)
+                else:
+                    self.assertEqual(len(self.starts), 1)
+                    self.assertEqual(self.starts[0]["indexes"], ("1-010",))
+                    self.assertEqual("papers" in self.starts[0]["stages"], answer != "只看余额")
+
+
 class _Client:
     model = "synthetic"
     base_url = "https://example.invalid"
@@ -73,9 +340,11 @@ class _Client:
     def __init__(self, replies):
         self.replies = list(replies)
         self.sent = 0
+        self.messages = []
 
     def chat_tools(self, messages, tools):
         self.sent += 1
+        self.messages.append(list(messages))
         if not self.replies:
             raise AgentError("没有更多脚本化回复")
         return self.replies.pop(0)
@@ -88,6 +357,26 @@ def _call(name, arguments, call_id):
 
 
 class BudgetTests(unittest.TestCase):
+    def test_runtime_sends_bounded_sanitized_actual_chat_turns(self):
+        client = _Client([{"content": "还缺银行回函。", "tool_calls": []}])
+        client.key = "configured-test-key"
+        context = _snapshot().context(objective=r"这册还缺什么？C:\客户\回函")
+        turns = [("最早的问题", "最早的回复"), ("另一个旧问题", "另一个旧答复"),
+                 ("第二个问题", "读取了余额"), ("第三个问题", "答" * 1000),
+                 ("货币资金多少钱？", "两个一级科目"),
+                 (r'做货币资金底稿 "D:\客户\输出" 密钥是 sk-demo123',
+                  r'底稿已生成。见 "\\server\shared\私有底稿.xlsx" 和 "/archive/private path"。configured-test-key')]
+        AgentRuntime(client, ToolRegistry([]), context, chat_turns=turns).run()
+        messages, = client.messages
+        self.assertEqual([msg["role"] for msg in messages], ["system"] + 4 * ["user", "assistant"] + ["user"])
+        self.assertEqual(messages[5]["content"], "货币资金多少钱？")
+        self.assertTrue(messages[-2]["content"].startswith("底稿已生成。"))
+        self.assertIn("这册还缺什么？", messages[-1]["content"])
+        for private in (r"D:\客户", r"\\server", "/archive", "sk-demo123", client.key,
+                        r"C:\客户", "最早的问题", "另一个旧问题"):
+            self.assertNotIn(private, str(messages))
+        self.assertEqual(len(messages[4]["content"]), 800)
+
     def test_model_request_limit_is_checked_before_sending(self):
         look = ToolSpec("look", "读取", {"type": "object", "properties": {"q": {"type": "string"}},
                                          "additionalProperties": False}, "read", _noop)

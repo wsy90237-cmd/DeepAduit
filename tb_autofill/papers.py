@@ -317,7 +317,7 @@ def _journal_facts(journal, ledger, names=None):
     complete = getattr(journal, "complete", True)
     checked = complete and ledger is not None and ledger.debit is not None and ledger.credit is not None
     facts = {
-        "source": "鼎信诺序时账（凭证分录）",
+        "source": "当前账套序时账（凭证分录）",
         "count": len(journal),
         "complete": complete,
         "scope_note": ("所选年度至当前月份的分录，不含尚未读取的期后月份或下一年度记录。" if complete else

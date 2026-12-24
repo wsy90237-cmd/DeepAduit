@@ -42,6 +42,17 @@ class ComponentTests(unittest.TestCase):
     def tearDown(self):
         self.root.destroy()
 
+    def test_destroying_dialog_cancels_only_its_own_callbacks(self):
+        dialog = tk.Toplevel(self.root)
+        theme.guard_window_timers(dialog)
+        own = dialog.after(15000, lambda: None)
+        other = self.root.after(15000, lambda: None)
+        dialog.destroy()
+        remaining = self.root.tk.splitlist(self.root.tk.call("after", "info"))
+        self.assertNotIn(own, remaining)
+        self.assertIn(other, remaining)
+        self.root.after_cancel(other)
+
     def test_card_wraps_its_content_with_padding_and_a_border(self):
         holder = tk.Frame(self.root, bg=theme.PAPER)
         holder.pack()

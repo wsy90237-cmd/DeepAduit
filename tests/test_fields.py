@@ -3,6 +3,8 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 
+from openpyxl import Workbook
+
 from tb_autofill import fields
 from tb_autofill.matching import match_fields
 from tb_autofill.models import LedgerRow
@@ -56,9 +58,27 @@ class TemplateScanTests(unittest.TestCase):
         self.assertEqual(len(only_opening.fields), 12)
         self.assertTrue(all(field.period == "opening" for field in only_opening.fields))
 
-    def test_unit_override_changes_factor(self):
-        wan = fields.scan_template(TEMPLATE, ("ending",), "万元")
-        self.assertEqual({field.unit_factor for field in wan.fields}, {Decimal(10000)})
+    def test_explicit_unit_must_match_template_declaration(self):
+        with self.assertRaisesRegex(ValueError, "模板声明金额单位为元"):
+            fields.scan_template(TEMPLATE, ("ending",), "万元")
+        declared = fields.scan_template(TEMPLATE, ("ending",), "自动")
+        self.assertEqual(declared.unit, "元")
+        self.assertEqual({field.unit_factor for field in declared.fields}, {Decimal(1)})
+
+    def test_multiple_declared_units_are_rejected_even_with_explicit_unit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "multi-unit.xlsx"
+            book = Workbook()
+            first = book.active
+            first["A1"] = "金额单位：元"
+            second = book.create_sheet("另一个表")
+            second["A1"] = "金额单位：万元"
+            book.save(path)
+            book.close()
+            for unit in ("自动", "元", "万元"):
+                with self.subTest(unit=unit):
+                    with self.assertRaisesRegex(ValueError, "多种金额单位"):
+                        fields.scan_template(path, unit=unit)
 
     def test_legacy_xls_rejected(self):
         with tempfile.NamedTemporaryFile(suffix=".xls", delete=False) as handle:

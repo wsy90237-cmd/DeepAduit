@@ -19,6 +19,7 @@ from .models import can_write, ledger_digest, money
 
 
 EVIDENCE_READ_GAP = "项目资料无法读取，本次底稿未勾稽该目录中的审计证据。请在底稿页检查项目资料目录。"
+TB_BALANCE_READ_GAP = "TB 副本已保存，但保存后无法回读平衡合计，请打开副本核验。"
 
 
 def _revision(context):
@@ -61,27 +62,13 @@ def check_template_identity(context):
     if context.snapshot.template_digest != scan.digest:
         raise ValueError("已扫描模板与磁盘文件版本不同，请重新选择模板后复核。")
     workbook.validate_source_context(scan, context.results, context.rows)
-    name = fields.text_key(context.subject.name).casefold()
-    declared = scan.subject_names
-    filename = scan.path.stem
-    named_company = re.search(r"(?:有限责任公司|股份有限公司|有限公司)", filename)
-    mismatch = bool(name and ((declared and any(fields.text_key(item).casefold() != name for item in declared))
-                              or (not declared and named_company and name not in fields.text_key(filename).casefold())))
-    details = []
-    if mismatch:
-        details.append("模板声明主体为「" + "、".join(declared[:3]) + "」。" if declared else
-                       f"模板文件名「{scan.path.name}」中有不同的公司名称。")
-        if declared:
-            note = "模板表头主体与账套不同，TB 副本保留原表头，出具前需更正并复核。"
-            details.append(note)
-            context.add_gap(note)
-    if scan.period_warning:
-        details.append(scan.period_warning)
-        context.add_gap(scan.period_warning)
-    if details:
-        raise AgentPause(f"当前账套是「{context.subject_label}」。{''.join(details)}"
+    issues = workbook.template_context_issues(scan, context.subject.name)
+    if issues:
+        for issue in issues:
+            context.add_gap(issue)
+        raise AgentPause(f"当前账套是「{context.subject_label}」。{''.join(issues)}"
                          "请确认是否借用该模板的格式，按当前账套和期间继续。",
-                         ("借用格式，按当前账套继续", "更换模板", "去工作台更换账套"), kind="template")
+                         ("借用格式，按当前账套继续", "更换模板", "更换账套"), kind="template")
 
 
 def _counts(results):
@@ -118,8 +105,8 @@ def get_project_context(context, arguments, runtime):
         "periods": list(context.periods),
         "counts": _counts(context.results),
         "pending": pending,
-        "artifacts": [{"kind": item.get("kind", ""), "name": item.get("name", ""),
-                       "target": item.get("target", ""), "sha256": item.get("sha256", "")}
+        "artifacts": [{key: item[key] for key in ("kind", "name", "target", "sha256", "balance_status")
+                       if key in item}
                       for item in context.artifacts],
         "tb_exported": context.tb_exported,
         "notes_ready": context.notes_ready,
@@ -133,10 +120,11 @@ def search_accounts(context, arguments, runtime):
     rows = [row for row in context.rows if level is None or row.level == int(level)]
     if query:
         rows = [row for row in rows if query in f"{row.code} {row.name} {row.path}".casefold()]
-    rows = rows[:limit]
-    return _ok(context, f"匹配到 {len(rows)} 个科目。", {
-        "accounts": [_account_fact(row) for row in rows],
-        "limit": limit,
+    total = len(rows)
+    shown = rows[:limit]
+    return _ok(context, f"匹配到 {total} 个科目，返回 {len(shown)} 个。", {
+        "accounts": [_account_fact(row) for row in shown],
+        "limit": limit, "total": total, "returned": len(shown), "truncated": len(shown) < total,
         "note": "只返回本次运行快照中的科目；未列出的科目仍可能存在，不代表零余额。",
     })
 
@@ -410,11 +398,10 @@ def export_tb_copy(context, arguments, runtime):
         target.parent.mkdir(parents=True, exist_ok=True)
         return workbook.write_results(scan, context.results, target,
                                       rows=tuple(context.rows), allow_empty=has_confirmed,
-                                      preserve_tb_balance=True)
+                                      preserve_tb_balance=True, source_subject=context.subject)
 
     try:
         saved = _write_output(context, path, write, runtime)
-        checks = workbook.tb_balance_checks(saved, scan)
     except workbook.TBBalanceRegression as exc:
         return _error(str(exc))
     except PermissionError:
@@ -423,8 +410,28 @@ def export_tb_copy(context, arguments, runtime):
         return _error(f"未生成 Excel：{exc}")
     except Exception as exc:
         return _error(f"Excel 写入或重算失败：{str(exc)[:300]}")
-    notes = workbook.tb_balance_summary(checks, context.results) if checks else ["重算后未识别到可核验的合计。"]
-    notes += [item for item in context.gaps if item.startswith(("模板表头主体", "模板截止日期"))]
+    context.tb_exported = True
+    try:
+        checks = workbook.tb_balance_checks(saved, scan)
+    except Exception:
+        balance_status = "read_failed"
+        notes = [TB_BALANCE_READ_GAP]
+        context.add_gap(TB_BALANCE_READ_GAP)
+    else:
+        verified = {(sheet, period, basis) for sheet, period, basis, _, _, difference in checks
+                    if difference is not None}
+        expected = {(item.target.sheet, item.target.period, item.target.basis)
+                    for item in context.results if item.target.measure == "balance"}
+        if any(workbook.tb_has_gap(check[-1]) for check in checks):
+            balance_status = "unbalanced"
+        elif checks and all(check[-1] is not None for check in checks) and expected <= verified:
+            balance_status = "balanced"
+        else:
+            balance_status = "unverified"
+        notes = (workbook.tb_balance_summary(checks, context.results) if checks else
+                 ["重算后未识别到可核验的合计。"])
+    notes += [item for item in context.gaps
+              if item.startswith(("模板表头主体", "模板文件名", "模板截止日期"))]
     relocated = _relocation_note(path, saved)
     if relocated:
         notes.insert(0, relocated)
@@ -432,6 +439,9 @@ def export_tb_copy(context, arguments, runtime):
     notes.extend(f"{'期初' if period == 'opening' else '期末'}非零科目未确认完整入表：{code} {name} {amount} 元"
                  for period, code, name, amount in gaps)
     unresolved = [item for item in context.results if matching.tb_review_item(item, context.rows)]
+    context.record_artifact("tb", saved, source=scan.source_digest or "",
+                            note=f"写入 {selected} 个字段，待处理 {len(unresolved)} 项",
+                            target="tb", balance_status=balance_status)
     report = saved.with_name(f"{saved.stem}-待处理.csv")
     try:
         workbook.export_report(report, unresolved, subject=context.subject_label,
@@ -439,17 +449,14 @@ def export_tb_copy(context, arguments, runtime):
     except OSError as exc:
         notes.append(f"待处理清单未保存：{exc}")
         report = None
-    context.tb_exported = True
-    context.record_artifact("tb", saved, source=scan.source_digest or "",
-                            note=f"写入 {selected} 个字段，待处理 {len(unresolved)} 项",
-                            target="tb")
     if report is not None:
         context.record_artifact("tb_pending", report, source=scan.source_digest or "",
                                 note="TB 待处理清单", target="tb_pending")
-    return _ok(context, f"已生成 TB 副本：{saved.name}；待处理 {len(unresolved)} 项。", {
+    read_failure = "；平衡合计回读失败" if balance_status == "read_failed" else ""
+    return _ok(context, f"已生成 TB 副本：{saved.name}{read_failure}；待处理 {len(unresolved)} 项。", {
         "output": saved.name, "pending_report": report.name if report else "",
         "selected": selected, "unresolved": len(unresolved), "gaps": len(gaps),
-        "balance": notes[:10],
+        "balance_status": balance_status, "balance": notes[:10],
     }, notes)
 
 
@@ -487,6 +494,8 @@ def report_projects(rows, library, *, limit=200, overview=False):
             grouped[paper.index_no]["codes"].append(code)
     projects = []
     for index_no in [paper.index_no for paper in audit_index.options(library)]:
+        if limit is not None and len(projects) >= limit:
+            break
         entry = grouped.get(index_no)
         if not entry:
             continue
@@ -494,37 +503,37 @@ def report_projects(rows, library, *, limit=200, overview=False):
         try:
             accounts, _scoped = papers.report_scope(rows, paper, library)
             is_pl = index_no.startswith(("4-", "5-")) or any(row.is_profit_loss for row in accounts)
-            if overview:
-                amounts = dxn_paper.totals(accounts, dxn_paper.presentation_direction(paper, accounts))
+            direction = dxn_paper.presentation_direction(paper, accounts)
+            amounts = dxn_paper.totals(accounts, direction)
+            start, end = ("previous_period", "period") if is_pl else ("opening", "ending")
+            first, last = amounts[start], amounts[end]
         except ValueError as exc:
             projects.append({"index_no": index_no, "name": paper.name, "error": str(exc)})
             continue
         if overview:
-            start, end = ("previous_period", "period") if is_pl else ("opening", "ending")
-            first, last = amounts[start], amounts[end]
             change = _amount(last - first) if first is not None and last is not None else None
             projects.append({"index_no": index_no, "name": paper.name,
                              start: _amount(first), end: _amount(last), "change": change})
         else:
-            total = sum((row.period_amount if is_pl else row.ending) or money("0") for row in accounts)
             projects.append({"index_no": index_no, "name": paper.name, "label": paper.label,
-                             "is_profit_loss": is_pl, "total": str(total),
-                             "accounts": [{"code": row.code, "name": row.name,
+                             "is_profit_loss": is_pl, "direction": direction, "total": _amount(last),
+                             "accounts": [{"code": row.code, "name": row.name, "direction": row.direction,
                                            "ending": _amount(row.ending),
                                            "period_amount": _amount(row.period_amount)}
                                           for row in accounts],
                              "mapped_basis": entry["basis"]})
-        if len(projects) >= limit:
-            break
     return projects, unmapped
 
 
 def list_report_projects(context, arguments, runtime):
     limit = max(1, min(int(arguments.get("limit", 100)), 200))
-    projects, unmapped = report_projects(context.rows, context.paper_library, limit=limit)
-    return _ok(context, f"识别到 {len(projects)} 个可出册报表项目。", {
-        "projects": projects, "unmapped": unmapped[:30],
-        "note": "未映射项目不会静默套用底稿；请人工确认归属。"})
+    projects, unmapped = report_projects(context.rows, context.paper_library, limit=None)
+    shown = projects[:limit]
+    return _ok(context, f"已归集 {len(projects)} 个报表项目，返回 {len(shown)} 个。", {
+        "projects": shown, "total": len(projects), "returned": len(shown),
+        "truncated": len(shown) < len(projects),
+        "unmapped": unmapped[:30], "unmapped_total": len(unmapped), "unmapped_truncated": len(unmapped) > 30,
+        "note": "项目金额按列报方向计算，空值表示缺少可靠来源。未映射科目请人工确认归属。"})
 
 
 # 缺少外部证据时可执行的替代程序：只是建议清单，执行与结论仍由项目组完成。

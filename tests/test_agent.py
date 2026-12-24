@@ -224,7 +224,7 @@ class RuntimeTests(unittest.TestCase):
             path.write_bytes(b"synthetic")
         context = snapshot().context(stages=("tb", "papers"), report_indexes=("1-010",))
         context.tb_exported = True
-        context.record_artifact("tb", tb, target="tb")
+        context.record_artifact("tb", tb, target="tb", balance_status="balanced")
         context.record_artifact("tb_pending", pending, target="tb_pending")
         context.record_artifact("workpaper", paper, target="1-010")
         client = FakeClient([reply(calls=[tool_call("finish", {
@@ -232,6 +232,19 @@ class RuntimeTests(unittest.TestCase):
         result = AgentRuntime(client, make_registry(), context, audit=lambda *_: None).run()
         self.assertEqual(result.status, "done", result.summary)
         self.assertEqual(len(result.artifacts), 3)
+        for status in ("read_failed", "unverified", "unbalanced", None):
+            with self.subTest(balance_status=status):
+                if status is None:
+                    context.artifacts[0].pop("balance_status")
+                else:
+                    context.artifacts[0]["balance_status"] = status
+                client = FakeClient([reply(calls=[tool_call("finish", {
+                    "status": "done", "summary": "已核验全部平衡"})])])
+                partial = AgentRuntime(client, make_registry(), context, audit=lambda *_: None).run()
+                self.assertEqual(partial.status, "partial")
+                self.assertNotIn("已核验全部平衡", partial.summary)
+                self.assertEqual(len(partial.artifacts), 3)
+
 
     def test_tool_result_scope_is_checked_before_sending_to_model(self):
         def secret(context, arguments, runtime):

@@ -13,7 +13,7 @@ from openpyxl import load_workbook
 from openpyxl.formula import Tokenizer
 from openpyxl.utils.cell import coordinate_to_tuple
 
-from .fields import file_digest
+from .fields import file_digest, text_key
 from .models import ledger_digest, money, require_writable
 
 
@@ -39,6 +39,30 @@ def validate_source_context(scan, results, rows):
         available = set(rows)
         if any(source not in available for result in results for source in result.sources):
             raise ValueError("结果包含当前账套之外的来源，请重新识别。")
+
+
+def template_context_issues(scan, subject_name=""):
+    """Return human-facing identity/period mismatches that require confirmation.
+
+    A template may legitimately be reused as a format, but that must be explicit:
+    both the GUI and the Agent use this function so neither path can silently write
+    another entity's or period's numbers into a workbook.
+    """
+    issues = []
+    if getattr(scan, "period_warning", ""):
+        issues.append(scan.period_warning)
+    subject_key = text_key(subject_name).casefold()
+    declared = [str(item) for item in getattr(scan, "subject_names", ()) if text_key(item)]
+    if subject_key and declared and any(text_key(item).casefold() != subject_key for item in declared):
+        issues.append("模板表头主体为「" + "、".join(declared[:3]) + "」，当前账套主体为「"
+                      + str(subject_name) + "」；TB 副本会保留原表头，出具前需更正并复核。")
+    elif subject_key and not declared:
+        filename = text_key(getattr(scan, "path", "").stem if getattr(scan, "path", None) else "")
+        named_company = re.search(r"(?:有限责任公司|股份有限公司|有限公司)", filename)
+        if named_company and subject_key not in filename:
+            issues.append(f"模板文件名「{getattr(scan, 'path', '')}」中的公司名称与当前账套主体"
+                          f"「{subject_name}」不同。")
+    return issues
 
 
 def planned_writes(scan, results, *, rows=None, allow_empty=False):
@@ -79,6 +103,7 @@ def tb_output_path(template):
 
 
 def tb_balance_checks(path, scan):
+    """Return differences in yuan so every template uses the same half-cent threshold."""
     from .matching import normalize
 
     groups = {}
@@ -109,10 +134,13 @@ def tb_balance_checks(path, scan):
             difference = None
             if len(cells) == 2 and all(items[0].is_formula for items in found):
                 try:
-                    amounts = [money(book[sheet][cell].value) for cell in cells]
+                    values = [book[sheet][cell].value for cell in cells]
+                    amounts = [money(value) * items[0].unit_factor
+                               for value, items in zip(values, found)
+                               if isinstance(value, (int, float, Decimal))]
                 except ValueError:
                     amounts = []
-                if len(amounts) == 2 and all(amount is not None for amount in amounts):
+                if len(amounts) == 2:
                     difference = amounts[0] - amounts[1]
             checks.append((sheet, period, basis, title, tuple(cells), difference))
         return checks
@@ -127,7 +155,7 @@ def tb_balance_summary(checks, results):
         if difference is None:
             summary.append(f"{label}：无法核验，请检查合计公式及其重算结果。")
         elif tb_has_gap(difference):
-            summary.append(f"{label}：不平衡，差额 {difference:,.2f}（模板单位）。")
+            summary.append(f"{label}：不平衡，差额 {difference:,.2f} 元。")
         else:
             summary.append(f"{label}：试算平衡。")
         verified.add((sheet, period, basis))
@@ -234,18 +262,23 @@ def verify_output(source, output, writes):
                 key = f"{sheet.title}!{cell.coordinate}"
                 actual = other[cell.coordinate]
                 if key in expected:
-                    value = money(actual.value)
-                    amount, factor = expected[key]
-                    if value is None or abs(value - amount) * factor > Decimal("0.005"):
+                    value = money(actual.value) if actual.data_type == "n" else None
+                    amount, factor = expected.pop(key)
+                    if value is None or tb_has_gap((value - amount) * factor):
                         raise ValueError(f"{key} 保存后的金额与计划不一致。")
                 elif _fingerprint(cell, before_links) != _fingerprint(actual, after_links):
                     raise ValueError(f"{key} 是保护区域但内容发生变化，输出未通过验证。")
+        if expected:
+            raise ValueError(f"{next(iter(expected))} 缺少计划写入的金额，输出未通过验证。")
     finally:
         before.close()
         after.close()
 
 
-def write_results(scan, results, output, *, rows=None, allow_empty=False, preserve_tb_balance=False):
+def write_results(scan, results, output, *, rows=None, allow_empty=False, preserve_tb_balance=True,
+                  source_subject=None):
+    from .excel_source import verify
+    verify(source_subject)
     writes = planned_writes(scan, results, rows=rows, allow_empty=allow_empty)
     output = Path(output).resolve()
     if output == scan.path or (output.exists() and os.path.samefile(output, scan.path)):
@@ -306,9 +339,17 @@ def write_results(scan, results, output, *, rows=None, allow_empty=False, preser
                 pythoncom.CoUninitialize()
         verify_output(scan.path, draft, writes)
         if preserve_tb_balance and writes:
-            guard_tb_balance(tb_balance_checks(scan.path, scan), tb_balance_checks(draft, scan))
+            before_checks = tb_balance_checks(scan.path, scan)
+            after_checks = tb_balance_checks(draft, scan)
+            guard_tb_balance(before_checks, after_checks)
+            before_values = {check[:-1]: check[-1] for check in before_checks}
+            unreadable = [check for check in after_checks
+                          if check[-1] is None and before_values.get(check[:-1]) is not None]
+            if unreadable:
+                raise ValueError("保存后合计公式没有可回读的重算结果，未发布该输出。")
         if file_digest(scan.path) != scan.digest:
             raise ValueError("导出期间原模板发生变化，未发布输出，请重新识别。")
+        verify(source_subject)
         # Windows rename refuses an existing destination, including one created after the initial check.
         os.rename(draft, output)
         return output

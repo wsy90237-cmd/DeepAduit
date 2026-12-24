@@ -13,6 +13,7 @@ import tempfile
 import time
 from decimal import Decimal
 
+from . import excel_source
 from .models import AuxiliaryBalanceRow, JournalRow, JournalRows, LedgerRow, PaperData, Subject, money
 
 _DRAFT = "财务报表底稿.xls"
@@ -115,6 +116,10 @@ def scan_projects(install_path: str = "") -> list[Path]:
         if data:
             project = data.parent if data.name.lower() == "data" else data
             roots.extend((project, project.parent))
+    return _projects_in(roots)
+
+
+def _projects_in(roots):
     found = set()
     for root in roots:
         if not root.is_dir():
@@ -131,6 +136,26 @@ def scan_projects(install_path: str = "") -> list[Path]:
                 continue
             found.add(data.parent)
     return sorted(found, key=lambda x: str(x).casefold())
+
+
+def projects_at(path: Path) -> list[Path]:
+    """投放的数据目录只用于定位项目，不用其中的配置或可执行文件启动数据库。"""
+    if path.is_symlink():
+        raise ValueError("请提供实际项目目录，不能使用符号链接。")
+    if path.is_file() and path.name == _DRAFT:
+        for parent in list(path.parents)[:4]:
+            try:
+                return [_data_dir(parent).parent]
+            except FileNotFoundError:
+                continue
+    if path.name.lower() == "powersj":
+        path = path.parent
+    if not path.is_dir():
+        raise ValueError("请提供鼎信诺项目文件夹、data 目录或项目中的财务报表底稿.xls。")
+    try:
+        return [_data_dir(path).parent]
+    except FileNotFoundError:
+        return _projects_in([path])
 
 
 def _draft_files(project: Path):
@@ -281,6 +306,8 @@ def validate_paper_data_source(data: PaperData) -> bool:
     """导出或发送前重验一致副本来源；来源被改动、成员变化或补入新表都判为失效。"""
     if not data.source_path or not data.source_tables or not data.source_fingerprint:
         return False
+    if data.source_tables in (excel_source.SOURCE_TABLES, excel_source.SOURCE_TABLES[:1]):
+        return excel_source.valid_fingerprint(data.source_fingerprint, len(data.source_tables))
     schema = Path(data.source_path) / "powersj"
     if any(_present_table(schema, table) for table in data.source_missing_tables):
         return False
@@ -760,12 +787,16 @@ def _auxiliary_balances(records, configs, rows, subject):
 
 
 def read_ledger(subject: Subject, install_path: str = "", status_callback=None) -> list[LedgerRow]:
+    if isinstance(subject, excel_source.ExcelSubject):
+        return excel_source.reload_source(subject).ledger(subject)
     with DxnLedgerDB(subject.project_path, install_path, status_callback) as database:
         return database.read(subject)
 
 
 def read_paper_data(subject: Subject, codes, install_path: str = "", with_journal=True,
                     status_callback=None) -> PaperData:
+    if isinstance(subject, excel_source.ExcelSubject):
+        return excel_source.paper_data(subject, codes, with_journal, JOURNAL_LIMIT)
     data = _data_dir(subject.project_path)
     tables = list(_TABLES)
     for table in _AUXILIARY_TABLES:
@@ -781,6 +812,8 @@ def read_paper_data(subject: Subject, codes, install_path: str = "", with_journa
 def read_journal(subject: Subject, code: str, install_path: str = "", status_callback=None,
                  limit: int = JOURNAL_LIMIT) -> list[JournalRow]:
     """单独会话读取序时账：只复制凭证分录表，不触发科目余额的完整拷贝。"""
+    if isinstance(subject, excel_source.ExcelSubject):
+        return read_journals(subject, [code], limit=limit)[code]
     with DxnLedgerDB(subject.project_path, install_path, status_callback,
                      tables=(_JOURNAL_TABLE,)) as database:
         return database.journal(subject, code, limit=limit)
@@ -792,6 +825,8 @@ def read_journals(subject: Subject, codes, install_path: str = "", status_callba
     wanted = [str(code) for code in codes if str(code or "").strip()]
     if not wanted:
         return {}
+    if isinstance(subject, excel_source.ExcelSubject):
+        return excel_source.journals(excel_source.reload_source(subject), wanted, limit)
     with DxnLedgerDB(subject.project_path, install_path, status_callback,
                      tables=(_JOURNAL_TABLE,)) as database:
         return {code: database.journal(subject, code, limit=limit) for code in wanted}

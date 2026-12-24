@@ -51,7 +51,7 @@ def activate_project(app, *, interactive=True, root_override=None):
     subject = app.loaded_subject
     if subject is None:
         if interactive:
-            messagebox.showinfo("项目资料", "请先在工作台读取主体和期间。", parent=app)
+            messagebox.showinfo("项目资料", "请先在对话中读取主体和期间。", parent=app)
         return
     root = root_override or _configured_root(app)
     if not root:
@@ -100,7 +100,7 @@ def open_project(app, *, choose_directory=False):
         return
     if choose_directory:
         if app.loaded_subject is None:
-            messagebox.showinfo("项目资料", "请先在工作台读取主体和期间。", parent=app)
+            messagebox.showinfo("项目资料", "请先在对话中读取主体和期间。", parent=app)
             return
         selected = filedialog.askdirectory(title="选择项目资料目录", mustexist=True, parent=app)
         store = activate_project(app, root_override=selected) if selected else None
@@ -164,9 +164,9 @@ class EvidenceDialog(tk.Toplevel):
         if intake and intake.store is store:
             auto_bar = ttk.Frame(self)
             auto_bar.grid(row=6, column=0, sticky='ew', padx=12, pady=6)
-            self.button(auto_bar, '自动收件详情', lambda: self.show_text('自动收件', '\n'.join(intake.notes)))
+            self.button(auto_bar, '自动收件详情', lambda: intake.show_report(self.show_text, details=True))
             self.button(auto_bar, '确认银行核对范围', intake.confirm)
-            self.button(auto_bar, '查看银行核对结果', lambda: self.show_text('银行核对任务单', intake.agent_brief()))
+            self.button(auto_bar, '查看银行核对结果', lambda: intake.show_report(self.show_text))
         self.button(bar, "批量读取 PDF", lambda: self.import_files(sorted(store.inbox.glob("*.pdf"))))
         self.button(bar, "打开原页所在 PDF", self.open_pdf)
         self.button(bar, "已核对资料归属", self.review_doc)

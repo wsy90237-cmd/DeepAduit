@@ -802,19 +802,32 @@ def validate_claims(results: list[MatchResult]) -> list[MatchResult]:
             result.reason = "原重复认领已重新检查；请确认选择"
             result.selected = False
     proposals = [result for result in results if result.status == "matched" and result.amount is not None]
+    groups = {}
+    for position, result in enumerate(proposals):
+        target = result.target
+        scope = target.sheet, target.period, target.basis, _claim_measure(result)
+        claims = groups.setdefault(scope, [])
+        claims.extend((str(source.code), position) for source in result.sources)
     conflicts = set()
-    for i, left in enumerate(proposals):
-        for right in proposals[i + 1:]:
-            if (left.target.sheet, left.target.period, left.target.basis, _claim_measure(left)) != (right.target.sheet, right.target.period, right.target.basis, _claim_measure(right)):
-                continue
-            complementary = (
-                left.target.measure == right.target.measure == "balance"
-                and {left.target.balance_side, right.target.balance_side} == {"借", "贷"}
-                and re.sub(r"\D", "", left.target.cell) == re.sub(r"\D", "", right.target.cell)
-                and left.source_ids == right.source_ids
-            )
-            if not complementary and any(_overlap(a, b) for a in left.sources for b in right.sources):
-                conflicts.update((id(left), id(right)))
+    for claims in groups.values():
+        claims.sort()
+        for offset, (code, position) in enumerate(claims):
+            left = proposals[position]
+            for cursor in range(offset + 1, len(claims)):
+                other_code, other_position = claims[cursor]
+                if not other_code.startswith(code):
+                    break
+                if position == other_position:
+                    continue
+                right = proposals[other_position]
+                complementary = (
+                    left.target.measure == right.target.measure == "balance"
+                    and {left.target.balance_side, right.target.balance_side} == {"借", "贷"}
+                    and re.sub(r"\D", "", left.target.cell) == re.sub(r"\D", "", right.target.cell)
+                    and left.source_ids == right.source_ids
+                )
+                if not complementary:
+                    conflicts.update((id(left), id(right)))
     for result in proposals:
         if id(result) in conflicts:
             result.status = "duplicate"

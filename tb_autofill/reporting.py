@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from calendar import monthrange
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -20,12 +21,15 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from unicodedata import normalize
 
-from . import analysis, audit_index, skills, workflow
+from . import audit_index, skills, workflow
+from .fields import UNITS
 from .models import ledger_digest, money
 
 ZERO = Decimal("0")
 PENDING = "待补"
+AMOUNT_UNIT = "元"
 
 # 模型回复未通过核对时的固定替换句：不能把未经核对的金额/引用写成事实。
 AMOUNT_REJECT = "（该句金额未核对，未采纳。）"
@@ -77,7 +81,7 @@ class ReportFacts:
     notes_draft: dict | None = None
 
     def amount_index(self) -> dict:
-        """本次请求允许出现的全部金额、科目编码、名称与计数（用于核对模型回复）。"""
+        """金额与标识的摘要；核对金额时仍须使用对应的项目或科目及期间。"""
         amounts, codes, names = set(), set(), set()
 
         def add(value):
@@ -86,7 +90,7 @@ class ReportFacts:
             except (TypeError, ValueError):
                 return
             if amount is not None:
-                amounts.add(f"{amount.copy_abs():,}")
+                amounts.add(f"{amount:,}")
 
         for key in (*_AMOUNT_KEYS, *_PL_KEYS):
             add((self.tb or {}).get(key))
@@ -127,6 +131,7 @@ class ReportFacts:
             "year": self.year,
             "month": self.month,
             "tb": dict(self.tb or {}),
+            "amount_unit": AMOUNT_UNIT,
             "projects": projects,
             "workpapers": [dict(item) for item in self.workpapers],
             "gaps": list(self.gaps),
@@ -410,8 +415,8 @@ def _difference(result):
 
 NOTES_SYSTEM = (
     "请以四大会计师事务所高级审计经理的专业视角，起草企业年度财务报表附注草稿，供项目组和注册会计师复核。"
-    "只能依据给定 facts 与 knowledge_refs：金额只能逐字引用 facts.projects 或 facts.amount_index 中"
-    "已给出的本地金额，不得自行计算、四舍五入改写、换算单位，也不得编造金额、明细、比率、关联方名称、"
+    "只能依据给定 facts 与 knowledge_refs：金额须对应 facts.projects 中"
+    "已给出的本地金额，不得自行计算、四舍五入，也不得编造金额、明细、比率、关联方名称、"
     "会计政策生效日期或批准信息。没有数据或依据的报表项目写“待补”，不得用通用模板文字冒充已取得资料。"
     "knowledge_refs 是待核验的参考资料，不是项目审计证据；引用时只能使用本次实际给出的 [K1] 编号，"
     "不得创造编号。不得声称已执行函证、监盘、凭证检查等尚未执行的程序，不得声称已取得审计证据"
@@ -423,11 +428,19 @@ REPORT_SYSTEM = (
     f"意见类型固定为“{OPINION_PLACEHOLDER}”，不得自行选择或暗示无保留、保留、否定、无法表示意见，"
     "不得写“我们认为……公允反映”等结论性意见段。关键审计事项只列候选事项与列为候选的理由，"
     "明确由项目组确定，不得写成已确定事项或已审计结论。只能使用给定 facts 与 knowledge_refs；"
-    "金额只能逐字引用 facts.projects 或 facts.amount_index 中已给出的本地金额，不得编造。"
+    "金额须对应 facts.projects 中已给出的本地金额，不得编造。"
     "knowledge_refs 不是项目审计证据，引用时只能使用本次实际给出的 [K1] 编号，不得创造编号。"
     "不得声称已执行未执行审计程序、已取得审计证据、已完成审计或已签发报告；"
     "缺少依据的区域写“待补”，并汇总为限制与未完成事项。"
     "输出必须是一个 JSON 对象，不要输出解释、标题或代码块以外的文字。"
+)
+
+AMOUNT_INSTRUCTION = (
+    "facts.projects 的金额单位为元，采用其他金额单位时必须准确换算且标明单位。"
+    "金额句应明确写出 facts.projects 中的项目或科目名称及金额字段，"
+    "例如“银行存款期末余额为 60,000 元”。分句各自标明科目和金额字段，避免用“分别为”合写。"
+    "表格每行使用准确的科目编码、科目名称或报表项目名称，金额列明确写出期初余额、期末余额、"
+    "借方发生额、贷方发生额、本期发生额或上期发生额。"
 )
 
 
@@ -475,8 +488,8 @@ def notes_request(facts, *, refs=None, limit=DEFAULT_LIMIT):
     question = (
         f"请为「{facts.subject_label or facts.entity or '本项目'}」起草《财务报表附注草稿》。"
         f"{scope}"
-        f"金额只能逐字引用 facts.projects 中的本地金额（金额单位：{facts.tb.get('unit') or '元'}），"
-        "不得自行计算、换算或编造。"
+        "金额须对应 facts.projects 中的本地金额，不得自行计算或编造。"
+        f"{AMOUNT_INSTRUCTION}"
         f"{_reference_instruction(refs)}"
         '按以下 JSON 结构输出：'
         '{"sections":[{"title":"报表项目或附注标题","items":["逐项附注说明"]}],'
@@ -509,7 +522,8 @@ def report_request(facts, *, refs=None, limit=DEFAULT_LIMIT):
         f"请为「{facts.subject_label or facts.entity or '本项目'}」起草《审计报告草稿》。"
         f"意见类型固定为“{OPINION_PLACEHOLDER}”，不得自行判断、暗示或填写其他意见类型。"
         "关键审计事项只列候选事项与理由，由项目组确定，不得写成已确定事项。"
-        "金额只能逐字引用 facts.projects 中的本地金额，不得自行计算、换算或编造；"
+        "金额须对应 facts.projects 中的本地金额，不得自行计算或编造。"
+        f"{AMOUNT_INSTRUCTION}"
         "缺少依据的地方写“待补”，并单独列出限制与未完成事项。"
         f"{_reference_instruction(refs)}"
         '按以下 JSON 结构输出：'
@@ -570,21 +584,245 @@ def _request_context(request):
     return summary, refs, allowed
 
 
-def _verification_sets(summary):
-    index = summary.get("amount_index")
-    if not isinstance(index, dict):
-        raise ValueError("请求缺少事实金额索引，不能核对模型金额；"
-                         "请用 notes_request/report_request 生成请求。")
-    facts = {"accounts": [{"opening": value} for value in index.get("amounts") or ()],
-             "all_codes": [str(code) for code in index.get("codes") or ()],
-             "counts": dict(index.get("counts") or {}),
-             "ledger_scope": {"rows": (index.get("counts") or {}).get("rows", 0)}}
-    facts["accounts"].extend({"name": str(name)} for name in index.get("names") or ())
-    return (analysis.fact_amounts(facts), analysis.fact_codes(facts),
-            analysis.fact_tokens(facts))
+_FIELD_LABELS = {
+    "opening": ("期初余额", "期初账面余额", "期初金额", "期初", "年初余额", "年初"),
+    "ending": ("期末余额", "期末账面余额", "期末金额", "期末", "本期末余额", "本期末"),
+    "debit": ("本期借方发生额", "借方发生额", "本期借方", "借方"),
+    "credit": ("本期贷方发生额", "贷方发生额", "本期贷方", "贷方"),
+    "current_period": ("本期发生额", "本期金额", "本期"),
+    "previous_period": ("上期发生额", "上期金额", "上期", "上年同期发生额", "上年同期"),
+}
+_FIELD_BY_LABEL = {label: key for key, labels in _FIELD_LABELS.items() for label in labels}
+_FIELD_LABEL = re.compile("|".join(sorted(_FIELD_BY_LABEL, key=len, reverse=True)))
+_NUMBER = r"[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
+_UNIT_SCALE = {**UNITS, "万": UNITS["万元"], "亿": UNITS["亿元"]}
+_UNIT_PATTERN = "|".join(sorted(_UNIT_SCALE, key=len, reverse=True))
+_DISPLAY = re.compile(
+    rf"(?<![A-Za-z0-9_+\-.,])(?P<value>{_NUMBER})\s*(?P<unit>{_UNIT_PATTERN})?$")
+_CHINESE_AMOUNT = re.compile(
+    r"[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟点负]+"
+    r"(?:[十百千万亿]?元|(?:多|余|左右)?$)")
+_NUMBER_TOKEN = re.compile(rf"{_NUMBER}|{_CHINESE_AMOUNT.pattern}")
+_DATE = re.compile(
+    r"(?<![\d,.])(?:截至|截止(?:于|至)?|于)?\s*(?:"
+    r"(?:(?P<year>[12]\d{3})年(?:度)?)?"
+    r"(?P<month>\d{1,2})月(?:\s*(?P<day>\d{1,2})日)?"
+    r"|(?P<year_only>[12]\d{3})年(?:度)?"
+    r"|(?P<iso_year>[12]\d{3})[-/](?P<iso_month>\d{1,2})(?:[-/](?P<iso_day>\d{1,2}))?"
+    r"|(?P<day_only>\d{1,2})日)(?![\d])")
+_SECTION_LABEL = re.compile(r"^(?:(?:第\s*\d+\s*[章节条项])|(?:明细表\s*\d+))$")
+_MEASURE = re.compile(r"(?:账面余额|余额|金额|发生额)$")
+_ASSIGN = re.compile(r"(?:\s|为|是|=|:)+$")
+_CUT = re.compile(r"[、]|(?<![0-9]),|,(?![0-9]{3}(?![0-9]))")
+_UNIT_LABEL = re.compile(
+    r"\(\s*(?:金额单位\s*:|单位\s*:)\s*([^()]*)\)|"
+    rf"\(\s*(?:人民币\s*)?({_UNIT_PATTERN}|百元|[美欧港日]元)\s*\)")
+_TABLE_IDENTITIES = {
+    "科目编码": ("code", True), "科目编号": ("code", True), "索引号": ("index_no", False),
+    "科目名称": ("name", True), "科目": ("name", True), "报表项目": ("name", False),
+    "项目": ("name", None), "名称": ("name", None),
+}
+_IDENTIFIER = re.compile(r"(?:科目(?:编码|编号)|索引号)\s*:?\s*([0-9][0-9.-]*)")
 
 
-def _verify_sentence(sentence, *, location, amounts, codes, tokens, allowed, warnings,
+def _normalized(text):
+    return normalize("NFKC", str(text or "")).replace("−", "-").strip()
+
+
+def _declared_unit(text):
+    units = {(match[1] or match[2]).strip().removeprefix("人民币").strip()
+             for match in _UNIT_LABEL.finditer(text)}
+    if not units:
+        return None
+    if len(units) == 1 and units <= _UNIT_SCALE.keys():
+        return units.pop()
+    return ""
+
+
+def _display_value(display, declared_unit):
+    unit = display["unit"]
+    if unit and declared_unit and _UNIT_SCALE[unit] != _UNIT_SCALE[declared_unit]:
+        return None
+    return money(display["value"]) * _UNIT_SCALE[unit or declared_unit or AMOUNT_UNIT]
+
+
+class _AmountVerification:
+    def __init__(self, summary):
+        if not isinstance(summary.get("amount_index"), dict):
+            raise ValueError("请求缺少事实金额索引，不能核对模型金额；"
+                             "请用 notes_request/report_request 生成请求。")
+        self.aliases = {}
+        self.records = {}
+        self.year = summary.get("year", 0)
+        self.month = summary.get("month", 0)
+        for position, project in enumerate(summary.get("projects") or ()):
+            self._record((position, None), project, project.get("balance") or {},
+                         ("name", "index_no", "label"))
+            for account_position, account in enumerate(project.get("accounts") or ()):
+                self._record((position, account_position), account, account,
+                             ("name", "code", "path"))
+        numeric_labels = {metadata[field] for metadata, _amounts in self.records.values()
+                          for field in ("name", "path") if re.search(r"[0-9]", metadata.get(field, ""))}
+        self.numeric_labels = re.compile(
+            r"(?:" + "|".join(re.escape(label) for label in sorted(numeric_labels, key=len, reverse=True))
+            + r")(?![0-9%元万亿])") if numeric_labels else None
+
+    def _record(self, key, record, values, fields):
+        metadata = {field: _normalized(record.get(field)) for field in fields}
+        amounts = {}
+        for field in _FIELD_LABELS:
+            value = values.get(field, values.get("period") if field == "current_period" else None)
+            if value not in (None, "", PENDING):
+                amounts[field] = money(value)
+        self.records[key] = (metadata, amounts)
+        for alias in set(metadata.values()) - {""}:
+            self.aliases.setdefault(alias, set()).add(key)
+
+    def _scopes(self, subject):
+        subject = subject.strip()
+        kind = re.match(r"^(报表项目|科目)\s*[:：]?\s*(.+)$", subject)
+        if kind:
+            return {key for key in self._scopes(kind[2]) if (key[1] is not None) == (kind[1] == "科目")}
+        scopes = self.aliases.get(subject, set())
+        pair = re.fullmatch(r"(.+?)\s*\(([^()]+)\)", subject)
+        if pair:
+            return self.aliases.get(pair[1].strip(), set()) & self.aliases.get(pair[2].strip(), set())
+        return scopes
+
+    def title_scopes(self, title):
+        label = _UNIT_LABEL.sub("", _normalized(title)).strip()
+        return self._scopes(label) or self._scopes(
+            re.sub(r"(?:明细表|明细|附注|汇总表|汇总)$", "", label).strip())
+
+    def _matches(self, scopes, field, value):
+        return value is not None and bool(scopes) and all(
+            self.records[scope][1].get(field) == value for scope in scopes)
+
+    def statement_fields(self, text):
+        fields = set(_FIELD_LABELS)
+        for date in _DATE.finditer(text):
+            year = int(date["year"] or date["year_only"] or date["iso_year"] or self.year)
+            month = int(date["month"] or date["iso_month"] or 0)
+            day = int(date["day"] or date["iso_day"] or 0)
+            date_fields = set()
+            if self.year and 1 <= self.month <= 12 and not date["day_only"]:
+                is_report_end = (month == self.month and
+                                 day in (0, monthrange(year, month)[1]))
+                is_report_end = is_report_end or (not month and self.month == 12)
+                if year == self.year and is_report_end:
+                    date_fields.update(("ending", "current_period", "debit", "credit"))
+                if year == self.year and (month, day) == (1, 1):
+                    date_fields.add("opening")
+                if year == self.year - 1 and is_report_end:
+                    date_fields.add("previous_period")
+            fields.intersection_update(date_fields)
+        return fields
+
+    def _claim(self, clause, scope, field, parent, period_fields, unit):
+        display = _DISPLAY.search(clause)
+        if display is None:
+            return None
+        prefix = re.sub(r"\s*(?:人民币|¥)$", "", clause[:display.start()].rstrip())
+        prefix = _ASSIGN.sub("", prefix)
+        subset = prefix.startswith("其中")
+        if subset:
+            prefix = prefix[2:].strip()
+        period = _FIELD_LABEL.search(prefix)
+        if period:
+            field = _FIELD_BY_LABEL[period[0]]
+            prefix = prefix[:period.start()] + prefix[period.end():]
+        subject = prefix.strip()
+        scopes = self._scopes(subject) or self._scopes(_MEASURE.sub("", subject))
+        if not subject or _MEASURE.fullmatch(subject):
+            scopes = scope
+        if subset:
+            scopes = {item for item in scopes if (item[0], None) in parent and item[1] is not None}
+        if field in period_fields and self._matches(scopes, field, _display_value(display, unit)):
+            return scopes, field
+        return None
+
+    def unverified(self, text, *, scope=(), field=None, table_cell=False, metadata=False,
+                   context_title="", unit=None):
+        text = _normalized(re.sub(r"\[K\d+\]", "", text))
+        local_unit = _declared_unit(text)
+        if local_unit == "" or unit == "":
+            return [text]
+        unit = local_unit or unit
+        text = _UNIT_LABEL.sub("", text).strip()
+        period_fields = self.statement_fields(text) & self.statement_fields(_normalized(context_title))
+        if metadata and (_SECTION_LABEL.fullmatch(text) or self.title_scopes(text)):
+            return []
+        if table_cell and text not in ("", PENDING, "-", "—"):
+            display = _DISPLAY.fullmatch(text)
+            if (display is None or field not in period_fields or
+                    not self._matches(scope, field, _display_value(display, unit))):
+                return [text]
+            return []
+
+        flagged = []
+        parent = set()
+        for clause in _CUT.split(text.rstrip("。!?;")):
+            clause = clause.strip()
+            non_date = _DATE.sub("", clause)
+            if not _DISPLAY.fullmatch(clause) and self.title_scopes(clause):
+                continue
+            non_identifier = _IDENTIFIER.sub(
+                lambda item: "" if item[1] in self.aliases else item[0], non_date)
+            if self.numeric_labels:
+                non_identifier = self.numeric_labels.sub("", non_identifier)
+            numbers = _NUMBER_TOKEN.findall(non_identifier)
+            if not numbers:
+                continue
+            claim = self._claim(non_date.strip(), scope, field, parent, period_fields, unit)
+            if claim is None:
+                flagged.extend(numbers)
+            else:
+                scope, field = claim
+                if any(key[1] is None for key in scope):
+                    parent = scope
+        return flagged
+
+    def table_row(self, headers, row, title_scope):
+        """Return the common record attested by every supplied row identifier."""
+        scopes = None
+        project_scopes = None
+        supplied = set()
+        invalid = set()
+        for index, (header, value) in enumerate(zip(headers, row)):
+            identity = _TABLE_IDENTITIES.get(header)
+            if not identity:
+                continue
+            kind, is_account = identity
+            value = _normalized(value)
+            if value in ("合计", "总计") and kind == "name":
+                candidates = {key for key in title_scope if key[1] is None}
+            else:
+                candidates = {key for key in self.aliases.get(value, ())
+                              if self.records[key][0].get(kind) == value}
+            if is_account is not None:
+                candidates = {key for key in candidates if (key[1] is not None) == is_account}
+            if value not in ("", PENDING, "-", "—"):
+                supplied.add(index)
+                if not candidates:
+                    invalid.add(index)
+            if is_account is False:
+                project_scopes = candidates if project_scopes is None else project_scopes & candidates
+            else:
+                scopes = candidates if scopes is None else scopes & candidates
+        if scopes is None:
+            scopes = title_scope if project_scopes is None else project_scopes
+        elif project_scopes is not None:
+            scopes = {scope for scope in scopes if (scope[0], None) in project_scopes}
+        if title_scope and scopes:
+            scopes = {scope for scope in scopes if scope in title_scope or
+                      (scope[0], None) in title_scope}
+        if not scopes and not invalid:
+            invalid.update(supplied)
+        return scopes, invalid
+
+
+def _verify_sentence(sentence, *, location, verification, allowed, warnings, scope=(),
+                     field=None, table_cell=False, metadata=False, context_title="", unit=None,
                      opinion_banned=(), claim_banned=()):
     if any(phrase in sentence for phrase in opinion_banned):
         warnings.append(f"{location}：出现需项目组确定的意见表述，该句未采纳。")
@@ -598,23 +836,21 @@ def _verify_sentence(sentence, *, location, amounts, codes, tokens, allowed, war
         warnings.append(f"{location}：引用编号 {'、'.join(unknown)} 不在本次 knowledge_refs 中，"
                         "该句未采纳。")
         return CITATION_REJECT, False
-    flagged = analysis.suspicious_numbers(sentence, amounts, codes, extra=tokens)
+    flagged = verification.unverified(sentence, scope=scope, field=field,
+                                      table_cell=table_cell, metadata=metadata, context_title=context_title, unit=unit)
     if flagged:
-        warnings.append(f"{location}：金额 {'、'.join(flagged[:5])} 未能核对，该句未采纳。")
+        warnings.append(f"{location}：金额 {'、'.join(flagged[:5])} 未能按科目或报表项目、"
+                        "期间与金额单位核对，未采纳。")
         return AMOUNT_REJECT, False
     return sentence, True
 
 
-def _verify_text(text, *, location, amounts, codes, tokens, allowed, warnings,
-                 opinion_banned=(), claim_banned=()):
+def _verify_text(text, **checks):
     parts, accepted = [], False
     for sentence in re.split(r"(?<=[。！？；;])", str(text or "")):
         if not sentence.strip():
             continue
-        verified, ok = _verify_sentence(
-            sentence, location=location, amounts=amounts, codes=codes, tokens=tokens,
-            allowed=allowed, warnings=warnings,
-            opinion_banned=opinion_banned, claim_banned=claim_banned)
+        verified, ok = _verify_sentence(sentence, **checks)
         parts.append(verified)
         accepted = accepted or ok
     return "".join(parts).strip(), accepted
@@ -717,7 +953,7 @@ def _stamp(kind):
 def parse_notes(answer, request):
     """解析附注草稿：只接受结构合法的 sections/tables，逐句核对引用与金额。"""
     summary, refs, allowed = _request_context(request)
-    amounts, codes, tokens = _verification_sets(summary)
+    verification = _AmountVerification(summary)
     data = _json_object(answer)
     warnings = []
     sections, section_warnings = _parse_sections(data)
@@ -727,32 +963,50 @@ def parse_notes(answer, request):
     if not sections and not tables:
         raise ValueError("模型返回的附注草稿没有可用的 sections 或 tables；未采纳。")
 
+    checks = {"verification": verification, "allowed": allowed, "warnings": warnings}
     checked_sections = []
     for section in sections:
-        title, _ok = _verify_text(section["title"], location="附注标题",
-                                  amounts=amounts, codes=codes, tokens=tokens,
-                                  allowed=allowed, warnings=warnings)
+        title, _ok = _verify_text(section["title"], location="附注标题", metadata=True,
+                                  **checks)
         paragraphs = []
         for paragraph in section["paragraphs"]:
             text, _accepted = _verify_text(paragraph, location=f"附注「{title}」",
-                                           amounts=amounts, codes=codes, tokens=tokens,
-                                           allowed=allowed, warnings=warnings)
+                                           scope=verification.title_scopes(title), context_title=title, unit=_declared_unit(_normalized(title)), **checks)
             paragraphs.append(text or PENDING)
         checked_sections.append({"title": title or PENDING, "paragraphs": paragraphs})
 
     checked_tables = []
-    for position, table in enumerate(tables, 1):
+    for table in tables:
+        title, title_ok = _verify_text(table["title"], location="附注表标题", metadata=True,
+                                       **checks)
+        columns = [_verify_text(column, location=f"附注表「{title}」列名", metadata=True,
+                                **checks) for column in table["columns"]]
+        headers = [_UNIT_LABEL.sub("", _normalized(column)).strip()
+                   for column in table["columns"]]
+        title_scope = verification.title_scopes(title)
         rows = []
         for row_position, row in enumerate(table["rows"], 1):
+            scope, invalid = verification.table_row(headers, row, title_scope)
+            location = f"附注表「{title}」第 {row_position} 行"
             cells = []
-            for cell in row:
+            for index, (header, cell) in enumerate(zip(headers, row)):
+                if index in invalid:
+                    warnings.append(f"{location}：{header}「{cell}」无法与本地科目或报表项目对应。")
+                    cells.append(AMOUNT_REJECT)
+                    continue
+                field = _FIELD_BY_LABEL.get(header)
+                is_identity = header in _TABLE_IDENTITIES
                 text, _accepted = _verify_text(
-                    cell, location=f"附注表「{table['title']}」第 {row_position} 行",
-                    amounts=amounts, codes=codes, tokens=tokens, allowed=allowed,
-                    warnings=warnings)
+                    cell, location=location, metadata=is_identity,
+                    scope=scope if title_ok and columns[index][1] else (),
+                    field=field, table_cell=bool(field), context_title=title,
+                    unit=(_declared_unit(_normalized(table["columns"][index]))
+                          if _UNIT_LABEL.search(_normalized(table["columns"][index]))
+                          else _declared_unit(_normalized(title))), **checks)
                 cells.append(text)
             rows.append(cells)
-        checked_tables.append({**table, "rows": rows})
+        checked_tables.append({"title": title, "columns": [column for column, _ok in columns],
+                               "rows": rows})
 
     body = "\n".join(str(item) for section in checked_sections
                      for item in [section["title"], *section["paragraphs"]])
@@ -774,24 +1028,23 @@ def parse_notes(answer, request):
 def parse_report(answer, request):
     """解析审计报告草稿：意见类型固定占位，关键审计事项仅作候选，并汇总限制事项。"""
     summary, refs, allowed = _request_context(request)
-    amounts, codes, tokens = _verification_sets(summary)
+    verification = _AmountVerification(summary)
     data = _json_object(answer)
     warnings = []
     sections, section_warnings = _parse_sections(data)
     warnings.extend(section_warnings)
 
+    checks = {"verification": verification, "allowed": allowed, "warnings": warnings,
+              "opinion_banned": _OPINION_PHRASES, "claim_banned": _CLAIM_PHRASES}
     checked_sections = []
     for section in sections:
         title, _ok = _verify_text(
-            section["title"], location="报告标题", amounts=amounts, codes=codes,
-            tokens=tokens, allowed=allowed, warnings=warnings,
-            opinion_banned=_OPINION_PHRASES, claim_banned=_CLAIM_PHRASES)
+            section["title"], location="报告标题", metadata=True, **checks)
         paragraphs = []
         for paragraph in section["paragraphs"]:
             text, _accepted = _verify_text(
-                paragraph, location=f"报告「{title}」", amounts=amounts, codes=codes,
-                tokens=tokens, allowed=allowed, warnings=warnings,
-                opinion_banned=_OPINION_PHRASES, claim_banned=_CLAIM_PHRASES)
+                paragraph, location=f"报告「{title}」", scope=verification.title_scopes(title), context_title=title, unit=_declared_unit(_normalized(title)),
+                **checks)
             paragraphs.append(text or PENDING)
         checked_sections.append({"title": title or PENDING, "paragraphs": paragraphs})
 
@@ -814,14 +1067,10 @@ def parse_report(answer, request):
                 warnings.append(f"关键审计事项候选第 {position} 项缺少事项名称，未采纳。")
                 continue
             matter_text, _ok = _verify_text(
-                matter, location=f"关键审计事项候选第 {position} 项", amounts=amounts,
-                codes=codes, tokens=tokens, allowed=allowed, warnings=warnings,
-                opinion_banned=_OPINION_PHRASES, claim_banned=_CLAIM_PHRASES)
+                matter, location=f"关键审计事项候选第 {position} 项", metadata=True, **checks)
             reason_text, _ok = _verify_text(
                 reason or PENDING, location=f"关键审计事项候选第 {position} 项理由",
-                amounts=amounts, codes=codes, tokens=tokens, allowed=allowed,
-                warnings=warnings, opinion_banned=_OPINION_PHRASES,
-                claim_banned=_CLAIM_PHRASES)
+                scope=verification.title_scopes(matter_text), **checks)
             if matter_text:
                 kam.append({"matter": matter_text, "reason": reason_text or PENDING})
 
@@ -835,9 +1084,7 @@ def parse_report(answer, request):
             if not text:
                 continue
             verified, _ok = _verify_text(
-                text, location=f"限制与未完成事项第 {position} 条", amounts=amounts,
-                codes=codes, tokens=tokens, allowed=allowed, warnings=warnings,
-                opinion_banned=_OPINION_PHRASES, claim_banned=_CLAIM_PHRASES)
+                text, location=f"限制与未完成事项第 {position} 条", **checks)
             if verified:
                 limitations.append(verified)
     local_gaps = [str(gap) for gap in (summary.get("readiness") or {}).get("blocking_gaps") or ()
@@ -1061,7 +1308,7 @@ def export_docx(path, draft, facts, kind="notes"):
     document.add_heading(str(draft.get("kind_label") or KIND_LABELS[kind]), level=1)
     document.add_paragraph(
         f"被审计单位：{view.get('entity') or PENDING}　｜　期间：{_period_text(view)}"
-        f"　｜　金额单位：{(view.get('tb') or {}).get('unit') or '元'}")
+        f"　｜　金额单位：{AMOUNT_UNIT}")
     notice = document.add_paragraph(DRAFT_NOTICE)
     notice.runs[0].italic = True if notice.runs else False
 
@@ -1168,7 +1415,7 @@ footer{{margin-top:28px;color:#746859;font-size:12px;border-top:1px solid #E7DCC
 </style></head><body>
 <h1>{escape(str(draft.get('kind_label') or KIND_LABELS[kind]))}</h1>
 <div class="notice">被审计单位：{escape(str(view.get('entity') or PENDING))}　｜　
-期间：{escape(_period_text(view))}　｜　{escape(DRAFT_NOTICE)}</div>
+期间：{escape(_period_text(view))}　｜　金额单位：{AMOUNT_UNIT}　｜　{escape(DRAFT_NOTICE)}</div>
 {body}{''.join(blocks)}{ref_html}
 <footer>{escape(FOOTER_TEXT)}　｜　来源指纹：{escape(str(view.get('source_fingerprint') or '—'))}</footer>
 </body></html>"""

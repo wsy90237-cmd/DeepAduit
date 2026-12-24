@@ -464,7 +464,7 @@ def _write_catalog(book, state, entries):
             "1、本目录所列底稿与工作簿中同名工作表一一对应，可按“对应工作表名称”直接查阅；",
             "2、索引号取自《审计业务索引号及底稿名称清单》，标黄行（资料性与程序性表格）未纳入报表科目；",
             "3、页次为工作簿内统一编号，打印装订调整顺序时请同步更新本目录与各表表头；",
-            "4、金额单位为人民币元，取数口径为鼎信诺科目余额表与序时账，未取得的数据写“待补”；",
+            "4、金额单位为人民币元，取数口径为当前账套科目余额表与序时账，未取得的数据写“待补”；",
             DRAFT_NOTICE):
         row += 1
         sheet.merge(row, 1, 6, text, font=SMALL_FONT, height=22)
@@ -778,7 +778,7 @@ def build(path, *, paper, subject_label, subject_row, rows, journal=None, draft_
     if total is None:
         raise ValueError("该科目没有可列示的余额数据。")
     check = reconcile(total, subject_row)
-    materials = paper_materials.for_paper(index_no, name)
+    materials = paper_materials.for_paper(index_no, name, enterprise=subject_row.subject_id.startswith("excel-"))
     pending = paper_materials.pending(materials)
     if not (narrative or {}).get("guide_notes"):
         draft_body = draft_body or ""

@@ -121,7 +121,7 @@ def prepare(store, entries, subject, rows, currency, library, source, extractor=
     if not paper or paper.name != '货币资金':
         return None, ['银行存款尚未对应货币资金底稿。']
     accounts, scoped = papers.report_scope(rows, paper, library)
-    listings, pages, records, issues, seen = [], [], [], [], set()
+    listings, pages, records, issues, seen = [], {}, [], [], set()
     with store._connect() as db:
         db.execute('CREATE TABLE IF NOT EXISTS intake_origin(digest TEXT PRIMARY KEY, path TEXT)')
         known = {row[0] for row in db.execute('SELECT path FROM intake_origin')}
@@ -154,11 +154,16 @@ def prepare(store, entries, subject, rows, currency, library, source, extractor=
                         db.execute('INSERT OR IGNORE INTO intake_text VALUES (?,?)', (digest, json.dumps(extracted)))
                 else:
                     extracted = json.loads(cached[0])
-                parsed = [(number, *parse_page(text.replace('\r\n', '\n'), subject, cutoff), text)
-                          for number, text in extracted]
-                if not parsed:
+                if not extracted:
                     raise ValueError('未提取到有效页')
-                pages.extend((label, digest, *item) for item in parsed)
+                for number, text in extracted:
+                    try:
+                        kind, evidence = parse_page(text.replace('\r\n', '\n'), subject, cutoff)
+                    except ValueError as exc:
+                        issues.append(f'{label} 第{number}页：待核，{exc}')
+                        continue
+                    key = (evidence.account_number.replace(' ', ''), kind)
+                    pages.setdefault(key, []).append((label, digest, number, evidence, text))
         except (ValueError, OSError, RuntimeError) as exc:
             issues.append(f'{label}：待核，{exc}')
             if suffix == '.xlsx':
@@ -173,29 +178,36 @@ def prepare(store, entries, subject, rows, currency, library, source, extractor=
     elif listings:
         issues.append('多份不同余额清单，无法确定采用哪份，请移出旧版。')
     comparable = set()
-    for label, digest, number, kind, evidence, text in pages:
-        book = lookup.get(evidence.account_number.replace(' ', ''))
+    kinds = {'confirmation': '银行回函', 'statement': '银行对账单'}
+    for (account, kind), candidates in pages.items():
+        if len(candidates) > 1:
+            refs = '、'.join(f'{item[0]} 第{item[2]}页' for item in candidates)
+            issues.append(f'账号 {account} 有多份{kinds[kind]}，未自动采用。请核对版本：{refs}')
+            continue
+        label, digest, number, evidence, text = candidates[0]
+        book = lookup.get(account)
         if not book and not listings:
             details = [row for row in scoped if row.level > 1 and row.code.startswith(bank.code) and row.ending is not None
                        and not any(other.code != row.code and other.code.startswith(row.code) for other in scoped)
-                       and evidence.account_number in re.findall(r'(?<!\d)\d+(?!\d)', row.name)]
+                       and account in re.findall(r'(?<!\d)\d+(?!\d)', row.name)]
             if len(details) == 1:
-                book = BankBalance(subject.name, evidence.account_number, currency, cutoff, details[0].ending)
+                book = BankBalance(subject.name, account, currency, cutoff, details[0].ending)
         result = reconcile_bank_balance(book or BankBalance(), evidence, evidence_kind=kind)
         if result.difference is None:
-            issues.append(f'{label} 第{number}页：待核，缺少可比逐户余额或口径不一致')
+            reason = '、'.join(result.issues) if book else '未找到唯一可比的逐户余额'
+            issues.append(f'{label} 第{number}页：待核，{reason}')
             continue
         if result.difference:
             issues.append(f'{label} 第{number}页：差异待核 {result.difference:.2f}')
         comparable.add((book.account_number, kind))
-        records.append(dict(field='银行回函余额' if kind == 'confirmation' else '银行对账单余额', value=str(evidence.balance),
+        records.append(dict(field=kinds[kind] + '余额', value=str(evidence.balance),
                             quote=text[:32000], comparison=f'账面 {book.balance:.2f}；银行减账面 {result.difference:.2f}',
                             risk='差异待核' if result.difference else '金额一致，非审计结论', next_step=result.recommendation,
                             filename=label, page=number, sha256=digest, ref=f'{digest}:{number}'))
     if not lookup:
         issues.append('请提供或复核逐户余额清单；目前无法检查清单内各户的资料覆盖情况。')
     for account in lookup:
-        missing = [name for kind, name in [('confirmation', '银行回函'), ('statement', '银行对账单')]
+        missing = [name for kind, name in kinds.items()
                    if (account, kind) not in comparable]
         if missing:
             issues.append(f'{listings[0][0]} · 账号 {account}：未匹配可比的{"、".join(missing)}；请核对原件、适用程序或替代证据。')

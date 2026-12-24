@@ -88,6 +88,7 @@ class BuildFactsTests(unittest.TestCase):
         self.assertEqual(value.tb["protected"], 1)
         self.assertEqual(value.tb["differences"], 1)
         self.assertEqual(value.tb["unit"], "万元")
+        self.assertEqual(value.summary()["amount_unit"], "元")
         self.assertEqual(value.tb["rows"], 4)
         self.assertEqual(value.tb["accounts"], 4)
         self.assertEqual(value.source_fingerprint, "fingerprint-synthetic")
@@ -227,6 +228,37 @@ class ParseNotesTests(unittest.TestCase):
         self.assertEqual(paragraph, reporting.AMOUNT_REJECT)
         self.assertTrue(any("9,888,888.88" in warning for warning in result["warnings"]))
 
+    def test_allowed_numbers_must_match_their_account_period_and_unit(self):
+        mismatches = [
+            "库存现金期末余额 60,000 元。",
+            "银行存款期末余额 50,000 元。",
+            "货币资金期末余额 60,000 元。",
+            "库存现金期末余额 -1,200 元。",
+            "库存现金期末余额 1,200.20 元。",
+            "库存现金期末余额 1,200 万元。",
+            "资产总额期末余额 61,200 元。",
+            "期末货币资金余额为 61,200 元，其中银行存款 1,200 元。",
+            "库存现金期末余额为 1001 元。",
+            "库存现金期末余额为 12 元。",
+            "库存现金期末余额为一千万元。",
+            "截至2025年12月31日，货币资金期末余额为 61,200 元。",
+        ]
+        valid = "库存现金期初余额为1,000元，期末余额为1,200元。"
+        result = reporting.parse_notes({
+            "sections": [{"title": "货币资金", "items": [*mismatches, valid]}]
+        }, self.request)
+        self.assertEqual(result["body_sections"][0]["paragraphs"],
+                         [reporting.AMOUNT_REJECT] * len(mismatches) + [valid])
+
+    def test_matching_statement_date_and_display_units(self):
+        prose = "截至2026年12月31日，库存现金期末余额为0.12万元。"
+        result = reporting.parse_notes({
+            "sections": [{"title": "货币资金", "items": [prose]}],
+            "tables": [{"title": "货币资金明细", "columns": ["科目名称", "期末余额（万元）"],
+                        "rows": [["库存现金", "0.12"]]}]}, self.request)
+        self.assertEqual(result["body_sections"][0]["paragraphs"], [prose])
+        self.assertEqual(result["tables"][0]["rows"], [["库存现金", "0.12"]])
+
     def test_unknown_citation_sentence_is_replaced(self):
         payload = {"sections": [{"title": "货币资金",
                                  "items": ["依据[K9]列示披露。"]}]}
@@ -243,6 +275,25 @@ class ParseNotesTests(unittest.TestCase):
         result = reporting.parse_notes(json.dumps(payload, ensure_ascii=False), self.request)
         self.assertEqual(result["tables"][0]["rows"][0][1], reporting.AMOUNT_REJECT)
         self.assertTrue(any("77,777.77" in warning for warning in result["warnings"]))
+
+    def test_table_uses_the_row_identity_and_period_column(self):
+        result = reporting.parse_notes({"tables": [{
+            "title": "货币资金明细",
+            "columns": ["科目编码", "科目名称", "期初余额（元）", "期末余额", "期末余额（万元）"],
+            "rows": [
+                ["1001", "库存现金", "1,000", "60,000", "1,200"],
+                ["1001", "银行存款", "1,000", "1,200", "待补"],
+                ["1002", "银行存款", "60,000", "60,000", ""],
+                ["1002", "库存现金", "50,000", "60,000", ""],
+            ],
+        }]}, self.request)
+        rejected = reporting.AMOUNT_REJECT
+        self.assertEqual(result["tables"][0]["rows"], [
+            ["1001", "库存现金", "1,000", rejected, rejected],
+            [rejected, rejected, rejected, rejected, "待补"],
+            ["1002", "银行存款", rejected, "60,000", ""],
+            [rejected, rejected, rejected, rejected, ""],
+        ])
 
     def test_malformed_structure_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -269,7 +320,7 @@ class ParseReportTests(unittest.TestCase):
             "opinion": "无保留意见",
             "sections": [{"title": "形成审计意见的基础",
                           "items": ["我们已执行全部审计程序，认为财务报表在所有重大方面公允反映。",
-                                    "本期货币资金余额 61,200 元。"]}],
+                                    "期末货币资金余额 61,200 元。"]}],
             "kam": [{"matter": "收入确认", "reason": "涉及管理层判断，列为候选事项。"}],
             "limitations": ["尚未取得银行函证回函。"],
         }
@@ -300,6 +351,22 @@ class ParseReportTests(unittest.TestCase):
                          for paragraph in section["paragraphs"])
         self.assertIn(reporting.AMOUNT_REJECT, text)
         self.assertTrue(any("123,456,789.00" in warning for warning in result["warnings"]))
+
+    def test_sections_and_candidate_reasons_keep_their_amount_attribution(self):
+        result = reporting.parse_report({
+            "sections": [{"title": "货币资金", "items": [
+                "期末余额为 61,200 元。",
+                "期初余额为 61,200 元。",
+                "银行存款期末余额为 1,200 元。",
+            ]}],
+            "kam": [{"matter": "管理费用", "reason": "上期发生额为 1,234.56 元。"}],
+            "limitations": ["管理费用上期发生额为 1,000 元。"],
+        }, self.request)
+        self.assertEqual(result["body_sections"][1]["paragraphs"], [
+            "期末余额为 61,200 元。", reporting.AMOUNT_REJECT, reporting.AMOUNT_REJECT
+        ])
+        self.assertEqual(result["kam"][0]["reason"], reporting.AMOUNT_REJECT)
+        self.assertIn("管理费用上期发生额为 1,000 元。", result["limitations"])
 
     def test_invalid_kam_and_limitation_shape_are_dropped(self):
         payload = {"sections": [], "kam": ["非对象"], "limitations": {"x": "y"}}
@@ -370,7 +437,7 @@ class DocxExportTests(unittest.TestCase):
             ensure_ascii=False), request)
         report_request = reporting.report_request(self.facts, refs=REFS)
         self.report = reporting.parse_report(json.dumps({
-            "sections": [{"title": "形成审计意见的基础", "items": ["货币资金余额 61,200 元。"]}],
+            "sections": [{"title": "形成审计意见的基础", "items": ["货币资金期末余额 61,200 元。"]}],
             "kam": [{"matter": "货币资金", "reason": "列为候选事项。"}],
             "limitations": ["尚未取得银行函证回函。"]}, ensure_ascii=False), report_request)
 
@@ -383,6 +450,7 @@ class DocxExportTests(unittest.TestCase):
         text = "\n".join(paragraph.text for paragraph in document.paragraphs)
         self.assertIn("财务报表附注草稿", text)
         self.assertIn("61,200", text)
+        self.assertIn("金额单位：元", text)
         self.assertIn("未签发", text)
         self.assertGreaterEqual(len(document.tables), 1)
         cells = [cell.text for table in document.tables for row in table.rows for cell in row.cells]
@@ -432,6 +500,7 @@ class DocxExportTests(unittest.TestCase):
         page = target.read_text(encoding="utf-8")
         self.assertIn(reporting.FOOTER_TEXT, page)
         self.assertIn("库存现金", page)
+        self.assertIn("金额单位：元", page)
 
 
 if __name__ == "__main__":

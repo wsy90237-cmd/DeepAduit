@@ -192,6 +192,7 @@ def autofit(window, *, min_width=0, min_height=0, max_width=None):
     """
     if not _alive(window):
         return None
+    theme.guard_window_timers(window)
     try:
         window.update_idletasks()
     except tk.TclError:

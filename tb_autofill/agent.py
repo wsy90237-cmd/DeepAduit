@@ -15,20 +15,43 @@ from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Callable, Iterable
 
-from . import brand
+from . import agent_paths, brand, excel_source
 from .ai import AIError
 
 MAX_OBSERVATION_CHARS = 12_000
 MAX_FINAL_CHARS = 12_000
+MAX_CHAT_TURNS = 4
+MAX_CHAT_MESSAGE_CHARS = 800
 DEFAULT_MAX_STEPS = 20
 DEFAULT_MAX_TOOL_CALLS = 40
 DEFAULT_MAX_MODEL_CALLS = 12
 DEFAULT_MAX_SECONDS = 15 * 60
 TOOL_KINDS = {"read", "compute", "model", "write", "user"}
+
+_CHAT_SECRET = re.compile(
+    r"(?i)(?:\b(?:api[ _-]?key|access[ _-]?token|password|token|secret)\b|口令|密码|密钥)"
+    r"""\s*["']?\s*(?:[:=：]|是)\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,，;；。？！&<>"']+)|"""
+    r"\b(?:Bearer\s+|sk-)[A-Za-z0-9._~+/-]+={0,2}|(?<=://)[^\s/:@]+:[^\s/@]+@"
+)
+_CHAT_PATH_START = r"(?:file://|~?/|\.\.?[/\\])"
+_CHAT_EXTRA_PATH = re.compile(
+    rf"""(?i)"{_CHAT_PATH_START}[^"\r\n]+"|“{_CHAT_PATH_START}[^”\r\n]+”|"""
+    rf"""'{_CHAT_PATH_START}[^'\r\n]+'|(?<![\w:/]){_CHAT_PATH_START}[^\s"'”’，。；,;]+"""
+)
+
+
+def clean_chat_text(text, key=""):
+    value = str(text or "").strip()
+    if isinstance(key, str) and key:
+        value = value.replace(key, "〔凭据〕")
+    value = _CHAT_SECRET.sub("〔凭据〕", value)
+    value = _CHAT_EXTRA_PATH.sub("〔本地路径〕", value)
+    return agent_paths.without_paths(value)
 
 
 class AgentError(Exception):
@@ -230,6 +253,8 @@ class AgentContext:
             self.revision_at_start = self.snapshot.revision()
 
     def ensure_current(self):
+        if not excel_source.is_current(self.subject):
+            raise StaleContextError("企业 Excel 来源已变化，请重新导入并复核。")
         current = (self.current_fingerprint() if callable(self.current_fingerprint)
                    else self.snapshot.revision())
         if current != self.revision_at_start:
@@ -259,15 +284,18 @@ class AgentContext:
         self.model_requests.append({"scope": sorted(str(item) for item in scope),
                                     "at": _now()})
 
-    def record_artifact(self, kind, path, *, source="", note="", target=""):
+    def record_artifact(self, kind, path, *, source="", note="", target="", balance_status=""):
         target_path = Path(path)
-        self.artifacts.append({
+        artifact = {
             "kind": str(kind), "target": str(target), "path": str(target_path),
             "name": target_path.name,
             "sha256": _sha256(target_path) if target_path.is_file() else "",
             "source": str(source)[:400], "note": str(note)[:400],
             "created_at": _now(),
-        })
+        }
+        if balance_status:
+            artifact["balance_status"] = balance_status
+        self.artifacts.append(artifact)
         return target_path
 
     def add_gap(self, text):
@@ -448,7 +476,7 @@ class AgentRuntime:
                  approve: Callable[[ApprovalRequest], ApprovalDecision] | None = None,
                  ask_user: Callable[[str, tuple], str] | None = None,
                  audit: Callable[[str, dict], None] | None = None,
-                 save_pause=None, preflight=None, export_checkpoint=None):
+                 save_pause=None, preflight=None, export_checkpoint=None, chat_turns=()):
         self.client = client
         self.registry = registry
         self.context = context
@@ -469,6 +497,7 @@ class AgentRuntime:
         self._auto_write = {}
         self._approved_path = ""
         self._failures = {}
+        self._chat_turns = tuple(chat_turns)[-MAX_CHAT_TURNS:]
         if context.scope_approver is None:
             context.scope_approver = self._approve_scope
         self._messages = []
@@ -565,7 +594,8 @@ class AgentRuntime:
         if spec.kind == "write":
             if name == "export_tb_copy" and self._artifact_ok("tb", "tb"):
                 pending = "" if self._artifact_ok("tb_pending", "tb_pending") else "待处理清单未保存。"
-                return {"ok": True, "summary": f"本次任务已生成 TB 副本，可在产物区打开。{pending}"}
+                balance_note = self._tb_balance_note()
+                return {"ok": True, "summary": f"本次任务已生成 TB 副本，可在产物区打开。{balance_note}{pending}"}
             if name == "export_workpaper" and self._artifact_ok("workpaper", arguments.get("index_no")):
                 return {"ok": True, "summary": "本次任务已生成该文件，可在产物区打开。"}
             if name == "export_workpaper":
@@ -691,14 +721,18 @@ class AgentRuntime:
             "10. 能直接回答的问题直接用正文回答，不调用工具或 finish；审计事实缺失时才查询。"
             "调用工具时直接发工具调用，不写开场白、行动预告或重复自我介绍。\n"
             "11. 先给直接答案，再补上对用户有用的依据。简单问题用一小段回答。"
+            "问候、致谢和闲聊用一句自然回应；用户没问项目状态时，不复述主体、期间或科目数量。"
+            "面向用户只说审计动作和结果，不出现工具名、调用步骤、阶段编号或内部状态。"
             "复杂审计回复用短段落，必要时用 Markdown 小标题、列表或少量加粗。"
-            "只在确实影响本次问题时说明缺口或下一步，不自动附上项目状态或任务邀约。"
+            "只在确实影响本次问题时说明缺口或下一步，不自动附上项目状态或任务邀约。\n"
+            "12. 前几轮对话只用于理解指代和延续讨论；以最后一条运行任务给定的阶段和报表范围为准。"
         )
 
     def _user_prompt(self):
         cfg = self.context
         payload = {
-            "objective": cfg.objective or "完成本项目 TB 复核，并生成所选交付物草稿。",
+            "objective": clean_chat_text(cfg.objective, getattr(self.client, "key", ""))
+                         or "完成本项目 TB 复核，并生成所选交付物草稿。",
             "stages": list(cfg.stages),
             "report_indexes": list(cfg.report_indexes),
             "focus": cfg.focus,
@@ -731,6 +765,16 @@ class AgentRuntime:
                 return True
         return False
 
+    def _tb_balance_status(self):
+        artifact = next((item for item in reversed(self.context.artifacts)
+                         if item.get("kind") == "tb"), {})
+        return artifact.get("balance_status")
+
+    def _tb_balance_note(self):
+        return {"balanced": "", "unbalanced": "TB 合计仍有差额，需复核。",
+                "read_failed": "TB 副本已保存，但保存后无法回读平衡合计，请打开副本核验。"
+                }.get(self._tb_balance_status(), "TB 试算平衡尚未核验。")
+
     def _completion_gaps(self):
         """由本地程序核对本次勾选的交付物，不采信模型自述的完成。"""
         missing = []
@@ -740,6 +784,8 @@ class AgentRuntime:
                 missing.append("TB 副本未生成")
             elif not self._artifact_ok("tb"):
                 missing.append("TB 副本文件缺失、被移动或哈希不符")
+            elif self._tb_balance_status() != "balanced":
+                missing.append(self._tb_balance_note())
             if not self._artifact_ok("tb_pending"):
                 missing.append("TB 待处理清单未生成")
         if "papers" in stages:
@@ -766,8 +812,12 @@ class AgentRuntime:
             if requested == "done":
                 requested = "partial"
                 prefix = "部分完成："
-                summary = prefix + ("；".join(missing[:6]) + "。" + (summary or "")).strip()
+                summary = prefix + "；".join(item.rstrip("。") for item in missing[:6]) + "。"
             self.emit("warning", "交付物未齐全", "；".join(missing)[:1000], {"missing": missing})
+        elif requested == "done" and "tb" in self.context.stages and self._tb_balance_status() != "balanced":
+            # 防御性兜底：_completion_gaps 应已拦截；即使遗漏也不能把未核验报成完成。
+            requested = "partial"
+            summary = "部分完成：" + self._tb_balance_note()
         self.emit("answer", "Agent 完成" if requested == "done" else "Agent 暂停",
                   summary or "本次运行结束", {"status": requested})
         self._audit("agent_run_end", status=requested, artifacts=len(self.context.artifacts))
@@ -828,6 +878,7 @@ class AgentRuntime:
                     self.context.budget.steps, self.context.budget.tool_calls = steps, tools
                     self.context.budget.model_calls = models
                 if continuation["kind"] == "question":
+                    answer = clean_chat_text(answer, getattr(self.client, "key", ""))
                     call_id = continuation["call_id"]
                     if call_id is not None:
                         if calls and calls[0].get("id") == call_id:
@@ -937,8 +988,16 @@ class AgentRuntime:
         return self._result("error", "本次运行未完成。", str(exc))
 
     def _initial_messages(self):
-        return [{"role": "system", "content": self._system_prompt()},
-                {"role": "user", "content": self._user_prompt()}]
+        messages = [{"role": "system", "content": self._system_prompt()}]
+        key = getattr(self.client, "key", "")
+        for user, assistant in self._chat_turns:
+            user = clean_chat_text(user, key)[:MAX_CHAT_MESSAGE_CHARS]
+            assistant = clean_chat_text(assistant, key)[:MAX_CHAT_MESSAGE_CHARS]
+            if user and assistant:
+                messages.extend(({"role": "user", "content": user},
+                                 {"role": "assistant", "content": assistant}))
+        messages.append({"role": "user", "content": self._user_prompt()})
+        return messages
 
 
 def recovery_hint(tool, error, *, repeated=False):

@@ -17,7 +17,7 @@ from tb_autofill.models import LedgerRow, Subject
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--page", choices=(*workspace.PAGES, "settings"), default="overview",
+    parser.add_argument("--page", choices=(*workspace.PAGES, "settings"), default="agent",
                         help="页面键；settings 为 security 的易记别名")
     parser.add_argument("--shot", help="截取当前页面到指定 PNG 后退出，用于设计核对")
     parser.add_argument("--size", help="窗口尺寸，如 1000x620；用于核对小屏与高分屏下的排版")

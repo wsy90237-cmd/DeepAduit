@@ -82,7 +82,7 @@ _LIBRARY = {
 FROM_LEDGER = {"科目余额表（鼎信诺账套）"}
 
 
-def for_paper(index_no, name, *, has_journal=False, category=""):
+def for_paper(index_no, name, *, has_journal=False, category="", enterprise=False):
     """返回该科目的资料需求清单：[(名称, 用途, 提供方, 是否已取得)]。"""
     from .paper_pack import category as detect
     key = category or detect(index_no, name)
@@ -94,9 +94,12 @@ def for_paper(index_no, name, *, has_journal=False, category=""):
         seen.add(name_text)
         if name_text in FROM_LEDGER:
             ready = True
+            if enterprise:
+                name_text, source = "科目余额表（企业 Excel）", "企业导出"
         result.append({"name": name_text, "usage": usage, "source": source, "ready": bool(ready)})
     if has_journal:
-        result.append({"name": "序时账（凭证分录）", "usage": "凭证抽查与截止性测试", "source": "鼎信诺账套",
+        result.append({"name": "序时账（凭证分录）", "usage": "凭证抽查与截止性测试",
+                       "source": "企业导出" if enterprise else "鼎信诺账套",
                        "ready": True})
     return result
 

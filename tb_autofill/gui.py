@@ -1,4 +1,4 @@
-"""桌面界面：鼎信诺科目余额 → 用户模板填列与复核。
+"""桌面界面：鼎信诺或企业 Excel → 用户模板填列与复核。
 
 界面只负责串联与确认，所有金额仍由 matching.resolve_match 在本地计算。
 """
@@ -21,7 +21,9 @@ from . import APP_NAME, ai as ai_module
 from . import dialogs as messagebox
 from . import (analysis, auditlog, audit_index, brand, dxn, dxn_paper, fields, knowledge, matching,
                paper_pack, paper_sheets, papers, sampling, settings, theme, workbook,
-               dxn_templates, workspace)
+               dxn_templates, excel_source, workspace)
+from . import tb_review as review
+from .tb_review import STATUS_LABEL, has_value
 from .models import Subject, ledger_digest, money
 from .connections import ModelDialog as AISettingsDialog
 
@@ -37,17 +39,6 @@ MUTED = theme.MUTED
 ACC = theme.ACCENT
 ACC_SOFT = theme.ACCENT_SOFT
 
-STATUS_LABEL = {
-    "matched": "已匹配",
-    "ambiguous": "待确认",
-    "unmatched": "未匹配",
-    "protected": "公式保护",
-    "included": "已含在总额",
-    "duplicate": "重复认领",
-    "missing": "缺少依据",
-    "basis_mismatch": "口径不符",
-    "invalid": "数据异常",
-}
 STATUS_TAG = {
     "matched": "ok",
     "ambiguous": "warn",
@@ -61,16 +52,15 @@ STATUS_TAG = {
 }
 
 
-def fmt_amount(value):
+def fmt_amount(value, factor=1):
     try:
         amount = money(value)
-        return "" if amount is None else f"{amount:,.2f}"
+        if amount is None:
+            return ""
+        places = 2 + max(0, Decimal(factor).adjusted())
+        return f"{amount:,.{places}f}"
     except ValueError:
         return str(value)
-
-
-def has_value(value):
-    return value is not None and str(value).strip() != ""
 
 
 def paper_source_key(data):
@@ -535,7 +525,7 @@ class PaperDialog(tk.Toplevel):
         return True
 
     def _preview_request(self, payload, model, destination):
-        self._preview_choice = tk.StringVar(value="")
+        self._preview_choice = tk.StringVar(self, value="")
         body = self.preview_bar.body
         for widget in body.winfo_children():
             widget.destroy()
@@ -721,7 +711,7 @@ class PaperDialog(tk.Toplevel):
         if not self._ensure_fresh_choices():
             return
         if not self.app.rows:
-            self.state.set("请先在「工作台」读取科目余额。")
+            self.state.set("请先在「对话」读取科目余额。")
             return
         code = self._synced_code
         if not code:
@@ -1061,7 +1051,13 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._request_close)
         self.after(80, self._pump)
         self._sync_ai_state()
-        self.after(250, self._autodetect)
+        self.bind("<Map>", self._enable_drop, add="+")
+
+    def _enable_drop(self, event):
+        if event.widget is self and not hasattr(self, "_drop_proc"):
+            from . import file_drop, ledger_chat
+            if file_drop.install(self, lambda paths: ledger_chat.drop(self, paths)):
+                self.agent_input_hint.configure(text="输入消息，或把文件拖到这里…")
 
     # ---------- 基础设施 ----------
 
@@ -1090,13 +1086,15 @@ class App(tk.Tk):
 
     def _request_close(self):
         if getattr(self, "agent_running", False):
-            if messagebox.askyesno("审计 Agent 运行中", "Agent 仍在运行。是否停止并退出？\n"
+            if messagebox.askyesno("审计 Agent 运行中", "Agent 仍在运行。是否停止，并在本轮本地写入结束后自动退出？\n"
                                                         "当前本地写入完成前不会强制中断。", parent=self):
+                self._close_after_agent = True
+                self.status_var.set("正在停止 Agent，结束后自动退出…")
                 from . import agent_ui
                 agent_ui.stop(self)
             return
         if self.busy or getattr(getattr(self, 'intake', None), 'running', False):
-            messagebox.showinfo("任务进行中", "请等待当前任务完成后退出，以确保临时副本和输出文件正确关闭。")
+            messagebox.showinfo("任务进行中", "请等待当前任务完成后退出，以确保临时副本和输出文件正确关闭。", parent=self)
             return
         self._save_signers()
         self.destroy()
@@ -1121,7 +1119,6 @@ class App(tk.Tk):
         self.chat_visible = False
         workspace.build_shell(self)
         self._build_header()
-        self._build_source(workspace.build_home(self))
         self.template_var = tk.StringVar()
         self.period_var = tk.StringVar(value="both")
         self.unit_var = tk.StringVar(value="自动")
@@ -1129,13 +1126,13 @@ class App(tk.Tk):
         self._build_log()
         workspace.build_pages(self)
         self._build_chat()
-        workspace.navigate(self, "tb")
+        workspace.navigate(self, "agent")
         if self._pending_error:
             self._log("设置读取失败：" + self._pending_error, error=True)
 
     def _card(self, row, title, pady=(10, 0), parent=None, column=0, padx=32):
         """白底卡片：1px 边框 + 标题，替代有年代感的 LabelFrame。"""
-        outer = tk.Frame(parent or self.workspace, bg=CARD, highlightbackground=BORDER,
+        outer = tk.Frame(parent, bg=CARD, highlightbackground=BORDER,
                          highlightthickness=1, bd=0)
         outer.grid(row=row, column=column, sticky="nsew", padx=padx, pady=pady)
         head = tk.Frame(outer, bg=CARD)
@@ -1162,20 +1159,25 @@ class App(tk.Tk):
             return
 
     def _build_header(self):
-        """页头：页面名（衬线）+ 当前项目一行；右侧只放项目的三个数字。"""
         bar = tk.Frame(self.content, bg=BG)
         self.page_header = bar
         bar.grid(row=0, column=0, sticky="ew")
         inner = tk.Frame(bar, bg=BG)
-        inner.pack(fill="x", padx=32, pady=(22, 14))
+        inner.pack(fill="x", padx=32, pady=(20, 12))
         inner.columnconfigure(0, weight=1)
         tk.Label(inner, textvariable=self.page_title, bg=BG, fg=TX,
-                 font=theme.font(20, weight="bold", family="display"), anchor="w").grid(
+                 font=theme.font(23, family="display"), anchor="w").grid(
             row=0, column=0, sticky="w")
-        tk.Label(inner, textvariable=self.page_context, bg=BG, fg=MUTED,
-                 font=theme.mono(9), anchor="w").grid(row=1, column=0, sticky="w", pady=(4, 0))
-        tk.Label(inner, textvariable=self.header_stats, bg=BG, fg=SEC,
-                 font=theme.mono(9), anchor="e").grid(row=0, column=1, rowspan=2, sticky="e")
+        context = tk.Label(inner, textvariable=self.page_context, bg=BG, fg=MUTED,
+                           font=theme.font(11), anchor="w", justify="left", width=1)
+        context.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        context.bind("<Configure>", lambda event: context.configure(wraplength=event.width))
+        self.page_subtitle = context
+        self.page_stats = tk.Label(inner, textvariable=self.header_stats, bg=BG, fg=SEC,
+                                   font=theme.font(11), anchor="e")
+        self.page_stats.grid(row=0, column=1, rowspan=2, sticky="e")
+        theme.Action(inner, "", self.toggle_sidebar, icon="panel", quiet=True).grid(
+            row=0, column=2, padx=(12, 0), sticky="e")
 
     def _build_source(self, parent):
         self.home_source, body, head = self._card(2, "账套来源", parent=parent, padx=0, pady=(8, 0))
@@ -1232,6 +1234,15 @@ class App(tk.Tk):
                           font=theme.font(9), anchor="w", justify="left")
         status.grid(row=0, column=0, sticky="ew", padx=(0, 10), pady=(0, 3))
         status.bind("<Configure>", lambda event: status.configure(wraplength=max(1, event.width)), add="+")
+        # 来源加载失败时就地提示：运行日志在另一页，收起状态下用户看不到。
+        self.source_hint_var = tk.StringVar()
+        self.source_hint = tk.Label(footer, textvariable=self.source_hint_var, bg=CARD, fg=theme.BAD,
+                                    font=theme.font(9), anchor="w", justify="left", width=1)
+        self.source_hint.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.source_hint.bind("<Configure>",
+                              lambda event: self.source_hint.configure(wraplength=max(1, event.width)),
+                              add="+")
+        self.source_hint.grid_remove()
         self.home_read = ttk.Button(footer, text="读取科目余额", style="Accent.TButton", command=self._read_ledger)
         self.home_read.grid(row=0, column=1, sticky="e")
         self.progress = ttk.Progressbar(footer, mode="indeterminate", length=theme.px(self, 120))
@@ -1257,6 +1268,8 @@ class App(tk.Tk):
         action = tk.Frame(bar, bg=CARD)
         action.pack(fill="x", pady=(0, 10))
         self.tb_review_summary = action
+        ttk.Button(action, text="另存已选字段", style="Accent.TButton",
+                   command=self._write_excel).pack(side="right")
         self.scan_state = tk.StringVar(value="")
         tk.Label(action, textvariable=self.scan_state, bg=CARD, fg=MUTED,
                  font=theme.font(8)).pack(side="left", padx=4)
@@ -1269,17 +1282,23 @@ class App(tk.Tk):
         controls.pack(fill="x")
         self.filter_var = tk.StringVar(value="全部")
         chooser = ttk.Combobox(controls, textvariable=self.filter_var, state="readonly", width=9,
-                               values=("全部", "需我处理", "可写入", "已匹配", "待确认", "未匹配", "公式保护", "已选中"))
+                               values=("全部", "需我处理", "已有差异", "可写入", "已选中", *STATUS_LABEL.values()))
         chooser.pack(side="left")
         chooser.bind("<<ComboboxSelected>>", lambda _event: self._refresh_tree())
-        for text, command in (("全选可写入", self._select_all_fillable), ("指定来源", self._manual_source)):
+        self.review_query = tk.StringVar()
+        search = ttk.Entry(controls, textvariable=self.review_query, width=14)
+        search.pack(side="left", padx=(6, 0), fill="x", expand=True)
+        search.bind("<Escape>", lambda _: self.review_query.set("") or "break")
+        window.bind("<Control-f>", lambda _: search.focus_set())
+        self.review_query.trace_add("write", self._schedule_review_search)
+        for text, command in (("勾选当前空白项", self._select_all_fillable), ("指定来源", self._manual_source)):
             ttk.Button(controls, text=text, command=command).pack(side="left", padx=(6, 0))
         # 低频动作收进「更多」，工具栏只留最常用的两个。
         more = ttk.Menubutton(controls, text="更多")
         menu = tk.Menu(more, tearoff=False, bg=CARD, fg=TX, activebackground=theme.ACCENT_SOFT,
                        activeforeground=TX, bd=0, font=(FONT, 9))
-        for text, command in (("允许覆盖", self._allow_overwrite), ("清空选择", self._clear_selection),
-                              ("变动分析", self._analyze_movements)):
+        for text, command in (("允许覆盖", self._allow_overwrite), ("取消当前列表勾选", self._clear_selection),
+                              ("变动分析", self._analyze_movements), ("导出复核清单", self._export_report)):
             menu.add_command(label=text, command=command)
         more.configure(menu=menu)
         more.pack(side="left", padx=(6, 0))
@@ -1676,6 +1695,15 @@ class App(tk.Tk):
     def _save_ai_tb(self, warning=""):
         scan, results, rows = deepcopy(self.scan), deepcopy(self.results), tuple(self.rows)
         subject = self._subject_label()
+        loaded_subject = getattr(self, "loaded_subject", None)
+        issues = workbook.template_context_issues(
+            scan, getattr(loaded_subject, "name", "") if loaded_subject else "")
+        if issues:
+            message = "\n\n".join(issues) + "\n\n是否确认借用该模板格式，按当前账套和期间继续生成？"
+            if not messagebox.askyesno("模板与账套不一致", message, parent=self):
+                self.scan_state.set("已取消生成 · 模板与账套主体或期间不一致")
+                self._log("已取消生成：模板与账套主体或期间不一致。")
+                return
         selected = sum(item.selected for item in results)
         has_confirmed = any(item.target.basis == "book" and item.status == "matched" and
                             item.difference is not None and
@@ -1692,7 +1720,7 @@ class App(tk.Tk):
             rejected = False
             try:
                 saved = workbook.write_results(scan, results, output, rows=rows, allow_empty=has_confirmed,
-                                                preserve_tb_balance=True) if selected or has_confirmed else None
+                                                preserve_tb_balance=True, source_subject=loaded_subject) if selected or has_confirmed else None
             except workbook.TBBalanceRegression as exc:
                 saved, checks, error, rejected = None, exc.checks, str(exc), True
             else:
@@ -1733,7 +1761,7 @@ class App(tk.Tk):
             first_gap = next(((sheet, difference) for sheet, _, _, _, _, difference in checks
                               if workbook.tb_has_gap(difference)), None)
             if first_gap:
-                balance += f"（{first_gap[0]}差额 {fmt_amount(first_gap[1])}，模板单位）"
+                balance += f"（{first_gap[0]}差额 {fmt_amount(first_gap[1])} 元）"
             if gap_count:
                 balance += f"；{gap_count} 个非零科目待核对入表"
             if audited:
@@ -1788,7 +1816,7 @@ class App(tk.Tk):
         if self.busy:
             return
         if not self.rows or self.loaded_subject is None:
-            messagebox.showinfo("缺少科目余额", "请先在「工作台」读取科目余额并确认主体、期间。", parent=self)
+            messagebox.showinfo("缺少科目余额", "请先在「对话」读取科目余额并确认主体、期间。", parent=self)
             return
         self._save_signers()
         PaperDialog(self, "paper")
@@ -1828,8 +1856,8 @@ class App(tk.Tk):
             return
         # 知识库已内置并在对话中自动检索，无需先手工选用条目。
         if role == "TB" and not self.results:
-            workspace.navigate(self, "tb")
-            messagebox.showinfo("缺少 TB", "请先读取账套并制作 TB 草稿，再进行知识库复核。")
+            workspace.navigate(self, "agent")
+            messagebox.showinfo("缺少 TB", "请先读取账套并制作 TB 草稿，再进行知识库复核。", parent=self)
             return
         if role in {"附注", "底稿", "报告"} and (not self.review_document or self.review_document["role"] != role):
             self._attach_review_document(role, after=lambda: self._agent_review(role))
@@ -1902,7 +1930,22 @@ class App(tk.Tk):
             self._set_busy(False)
             self._log(f"界面回调失败：{exc}", error=True)
         finally:
-            self.after(80, self._pump)
+            if not self._close_after_agent_when_idle():
+                self.after(80, self._pump)
+
+    def _close_after_agent_when_idle(self):
+        """用户确认「停止并退出」后，等本轮 Agent 收尾（含本地写入）再关窗。
+
+        返回 True 表示本窗口已销毁，调用方不再续排 `_pump`。
+        """
+        if not getattr(self, "_close_after_agent", False):
+            return False
+        if getattr(self, "agent_running", False):
+            return False
+        self._close_after_agent = False
+        self._save_signers()
+        self.destroy()
+        return True
 
     def _post(self, action):
         self.queue.put(action)
@@ -1920,6 +1963,7 @@ class App(tk.Tk):
 
     def _set_busy(self, busy, text=""):
         self.busy = busy
+        self.home_excel.configure(state="disabled" if busy else "normal")
         self.home_read.configure(state="disabled" if busy or self.current_subject is None else "normal")
         if busy:
             self.progress.grid(row=1, column=0, sticky="w", pady=(5, 0))
@@ -1929,9 +1973,9 @@ class App(tk.Tk):
             self.progress.stop()
             self.progress.grid_remove()
 
-    def _async(self, text, work, done=None, *, guard_context=True):
+    def _async(self, text, work, done=None, *, guard_context=True, on_error=None):
         if self.busy:
-            messagebox.showinfo("请稍候", "当前任务尚未完成。")
+            messagebox.showinfo("请稍候", "当前任务尚未完成。", parent=self)
             return
         self._set_busy(True, text)
         self._log(text)
@@ -1941,6 +1985,9 @@ class App(tk.Tk):
             try:
                 value = work()
             except Exception as exc:
+                if on_error:
+                    self._post(lambda exc=exc: self._finish_ok(text, exc, on_error, revision))
+                    return
                 detail = traceback.format_exc(limit=3)
                 self._post(lambda exc=exc, detail=detail: self._finish_error(text, exc, detail))
             else:
@@ -1953,7 +2000,9 @@ class App(tk.Tk):
         self._log(f"{text}失败：{exc}", error=True)
         for line in detail.strip().splitlines()[-2:]:
             self._log("  " + line.strip(), error=True)
-        messagebox.showerror("操作未完成", str(exc))
+        if text.startswith(("正在探测鼎信诺", "正在扫描鼎信诺", "正在读取项目底稿")):
+            self._source_hint(f"{text.rstrip('…')}失败：{exc}")
+        messagebox.showerror("操作未完成", str(exc), parent=self)
 
     def _finish_ok(self, text, value, done, revision=None):
         self._set_busy(False)
@@ -1965,9 +2014,19 @@ class App(tk.Tk):
                 done(value)
         except Exception as exc:
             self._log(f"{text}后处理失败：{exc}", error=True)
-            messagebox.showerror("操作未完成", str(exc))
+            messagebox.showerror("操作未完成", str(exc), parent=self)
 
     # ---------- 数据源 ----------
+
+    def _source_hint(self, message=""):
+        """来源加载失败时报在卡片内，并自动展开收起的选择区。"""
+        self.source_hint_var.set(message)
+        if not message:
+            self.source_hint.grid_remove()
+            return
+        if not self.home_source.winfo_manager():
+            self.show_source()
+        self.source_hint.grid()
 
     def _choose_install(self):
         if self.busy:
@@ -1978,21 +2037,27 @@ class App(tk.Tk):
             self._scan_projects()
 
     def _autodetect(self):
+        if self.busy:
+            return
+        self._source_hint("")
         self._async("正在探测鼎信诺安装目录…", dxn.discover_installations, self._on_installations)
 
     def _on_installations(self, found):
         if not found:
+            self._source_hint("未发现鼎信诺安装目录。请用「浏览…」选择含 bin\\mysqld.exe 的上级目录。")
             self._log("未发现鼎信诺安装目录，请用“选择…”指定 bin 的上级目录。")
             return
+        self._source_hint("")
         self.install_var.set(str(found[0]))
         self._log(f"已定位鼎信诺服务目录：{found[0]}")
         self._scan_projects()
 
     def _scan_projects(self):
+        self._source_hint("")
         path = self.install_var.get().strip()
         self._async("正在扫描鼎信诺项目…", lambda: dxn.scan_projects(path), self._on_projects)
 
-    def _on_projects(self, projects):
+    def _on_projects(self, projects, *, selected=None):
         self.projects = list(projects)
         names = [Path(item).name or str(item) for item in self.projects]
         project_values = [name if names.count(name) == 1 else f"{name} · {item}"
@@ -2002,21 +2067,27 @@ class App(tk.Tk):
         if not self.projects:
             self.project_full.set("")
             self.project_var.set("")
+            self._source_hint("未找到含科目余额数据库的项目目录。请确认安装目录选择正确，或重新扫描。")
             self._log("未找到含科目余额数据库的项目目录。")
             return
+        self._source_hint("")
         self._log(f"发现 {len(self.projects)} 个项目。")
-        self.project_box.current(0)
-        self._load_subjects()
+        self.project_box.current(self.projects.index(selected) if selected else 0)
+        if selected:
+            self.project_full.set(str(selected))
+        else:
+            self._load_subjects()
 
     def _load_subjects(self):
         index = self.project_box.current()
         if index < 0 or index >= len(self.projects):
             return
+        self._source_hint("")
         project = self.projects[index]
         self.project_full.set(str(project))
         self._async("正在读取项目底稿信息…", lambda: dxn.list_subjects(str(project)), self._on_subjects)
 
-    def _on_subjects(self, subjects):
+    def _on_subjects(self, subjects, *, selected=None):
         self.subjects = list(subjects)
         labels = [item.label for item in self.subjects]
         self.subject_box.configure(values=labels)
@@ -2025,10 +2096,12 @@ class App(tk.Tk):
             self.current_subject = None
             self.subject_var.set("")
             self.subject_full.set("")
+            self._source_hint("该项目未识别到可用主体。请更换项目，或检查项目底稿信息是否完整。")
             self._log("该项目未识别到可用主体。")
             return
+        self._source_hint("")
         self._log(f"识别到 {len(labels)} 个主体 / 期间。")
-        self.subject_box.current(0)
+        self.subject_box.current(self.subjects.index(selected) if selected else 0)
         self._on_subject()
 
     def _on_subject(self, _event=None):
@@ -2043,7 +2116,7 @@ class App(tk.Tk):
     def _pick_subject(self):
         """完整名称选择：下拉框放不下的长主体名在这里完整展示并可搜索。"""
         if not self.subjects:
-            messagebox.showinfo("尚未识别主体", "请先扫描项目并读取项目底稿信息。")
+            messagebox.showinfo("尚未识别主体", "请先扫描项目并读取项目底稿信息。", parent=self)
             return
         labels = [item.label for item in self.subjects]
         dialog = SubjectPicker(self, labels, max(0, self.subject_box.current()))
@@ -2056,16 +2129,16 @@ class App(tk.Tk):
         if self.busy:
             return
         if self.current_subject is None:
-            messagebox.showwarning("缺少主体", "请先选择主体单位。")
+            messagebox.showwarning("缺少主体", "请先选择主体单位。", parent=self)
             return
         try:
             year = int(self.year_var.get())
             month = int(self.month_var.get())
         except ValueError:
-            messagebox.showwarning("期间不完整", "请选择有效的年度与截止月份。")
+            messagebox.showwarning("期间不完整", "请选择有效的年度与截止月份。", parent=self)
             return
         if not (1900 <= year <= 2200 and 1 <= month <= 12):
-            messagebox.showwarning("期间不合法", "年度需在 1900–2200，月份需在 1–12。")
+            messagebox.showwarning("期间不合法", "年度需在 1900–2200，月份需在 1–12。", parent=self)
             return
         subject = Subject(self.current_subject.id, self.current_subject.name, year, month,
                           self.current_subject.project_path, self.current_subject.source_path,
@@ -2098,22 +2171,24 @@ class App(tk.Tk):
         value = self.period_var.get()
         return ("opening", "ending") if value == "both" else (value,)
 
-    def _recognize(self, *, use_ai=False):
+    def _recognize(self, *, use_ai=False, open_review=False, preview=None, on_error=None):
         if self.busy:
             return
         path = self.template_var.get().strip()
         if not path:
-            messagebox.showwarning("缺少模板", "请先选择模板文件。")
+            messagebox.showwarning("缺少模板", "请先选择模板文件。", parent=self)
             return
         if not self.rows:
-            messagebox.showwarning("缺少科目余额", "请先读取鼎信诺科目余额。")
+            messagebox.showwarning("缺少科目余额", "请先连接鼎信诺或导入企业 Excel。", parent=self)
             return
         unit = self.unit_var.get()
         periods = self._periods()
         rows = tuple(self.rows)
+        subject = getattr(self, "loaded_subject", None)
         self._invalidate_review()
 
         def work():
+            excel_source.verify(subject)
             scan = fields.scan_template(path, periods, unit)
             workbook.validate_source_context(scan, [], rows)
             scan.source_digest = ledger_digest(rows)
@@ -2125,13 +2200,20 @@ class App(tk.Tk):
             self._on_scanned(value)
             if use_ai:
                 self._draft_tb()
+            elif open_review:
+                self._open_tb_review()
 
-        self._async("正在识别模板字段并匹配…", work, done if use_ai else self._on_scanned)
+        if preview:
+            self._async("正在识别模板字段并匹配…", work, preview, on_error=on_error)
+        else:
+            self._async("正在识别模板字段并匹配…", work, done if use_ai or open_review else self._on_scanned)
 
     def _on_scanned(self, value):
         scan, results = value
         self.scan = scan
         self.results = results
+        self.filter_var.set("全部")
+        self.review_query.set("")
         elapsed = time.perf_counter() - getattr(self, "_recognize_started", time.perf_counter())
         self.scan_state.set(f"{len(self.results)} 个字段，单位：{scan.unit}，{elapsed:.2f} 秒")
         self._log(f"模板识别完成：{len(self.results)} 个字段，金额单位 {scan.unit}，"
@@ -2142,19 +2224,16 @@ class App(tk.Tk):
 
     # ---------- 结果表 ----------
 
+    def _schedule_review_search(self, *_args):
+        if getattr(self, "_search_timer", None):
+            self.after_cancel(self._search_timer)
+        self._search_timer = self.after(150, self._refresh_tree)
+
     def _visible_results(self):
         mode = self.filter_var.get()
-        if mode == "全部":
-            return list(enumerate(self.results))
-        if mode == "需我处理":
-            return [(index, item) for index, item in enumerate(self.results) if matching.tb_review_item(item, self.rows)]
-        if mode == "可写入":
-            return [(i, r) for i, r in enumerate(self.results)
-                    if r.amount is not None and r.status not in {"protected"}]
-        if mode == "已选中":
-            return [(i, r) for i, r in enumerate(self.results) if r.selected]
-        wanted = {key for key, label in STATUS_LABEL.items() if label == mode}
-        return [(i, r) for i, r in enumerate(self.results) if r.status in wanted]
+        query = self.review_query.get().strip().casefold()
+        return [(i, item) for i, item in enumerate(self.results)
+                if review.visible(item, self.rows, mode, query)]
 
     def _row_values(self, result):
         target = result.target
@@ -2164,15 +2243,19 @@ class App(tk.Tk):
             target.id,
             target.label,
             "期初" if target.period == "opening" else "期末",
-            fmt_amount(result.amount),
-            fmt_amount(target.value) if not target.is_formula else "公式",
-            fmt_amount(result.difference),
+            fmt_amount(result.amount, result.target.unit_factor),
+            fmt_amount(target.value, result.target.unit_factor) if not target.is_formula else "公式",
+            fmt_amount(result.difference, result.target.unit_factor),
             "; ".join(f"{row.code} {row.name}" for row in result.sources),
             result.reason or "",
         )
 
     def _refresh_tree(self):
+        if getattr(self, "_search_timer", None):
+            self.after_cancel(self._search_timer)
+            self._search_timer = None
         self.tree.delete(*self.tree.get_children())
+        self.reason_detail.set("")
         for index, result in self._visible_results():
             self.tree.insert("", "end", iid=str(index), values=self._row_values(result),
                              tags=(STATUS_TAG.get(result.status, "muted"),))
@@ -2184,6 +2267,10 @@ class App(tk.Tk):
         except (ValueError, IndexError):
             return
         if self.tree.exists(iid):
+            if not review.visible(result, self.rows, self.filter_var.get(), self.review_query.get().strip().casefold()):
+                self.tree.delete(iid)
+                self.reason_detail.set("")
+                return
             self.tree.item(iid, values=self._row_values(result),
                            tags=(STATUS_TAG.get(result.status, "muted"),))
 
@@ -2198,19 +2285,12 @@ class App(tk.Tk):
         if not self.results:
             self.stats.set("")
             return
-        total = len(self.results)
-        counts = {key: 0 for key in STATUS_LABEL}
-        for result in self.results:
-            counts[result.status] = counts.get(result.status, 0) + 1
-        selected = sum(1 for result in self.results if result.selected)
-        overwrite = sum(1 for result in self.results if result.selected and result.overwrite)
-        if self.filter_var.get() == "需我处理":
-            pending = sum(matching.tb_review_item(item, self.rows) for item in self.results)
-            self.stats.set(f"待处理字段 {pending} 项｜已确认填写 {selected} 项（含更新旧值 {overwrite} 项）")
-            return
-        self.stats.set(f"共 {total} 项｜已匹配 {counts['matched']}｜待确认 {counts['ambiguous']}｜"
-                       f"未匹配 {counts['unmatched']}｜缺少依据 {counts['missing']}｜公式 {counts['protected']}｜"
-                       f"已勾选 {selected}（其中覆盖 {overwrite}）")
+        visible = self.tree.get_children()
+        selected = sum(item.selected for item in self.results)
+        hidden = selected - sum(self.results[int(i)].selected for i in visible)
+        overwrite = sum(item.selected and item.overwrite for item in self.results)
+        self.stats.set(f"显示 {len(visible)} / {len(self.results)} 项  ·  共勾选 {selected} 项"
+                       f"（覆盖 {overwrite}，筛选外 {hidden}）  ·  Ctrl+F 搜项目、科目或单元格，Esc 清空")
 
     def _current_result(self):
         selection = self.tree.selection()
@@ -2244,8 +2324,8 @@ class App(tk.Tk):
             result = self.results[int(iid)]
         except (ValueError, IndexError):
             return
-        if result.status == "protected" or result.amount is None:
-            self._log(f"{result.target.id} 无可用金额，不能勾选（{result.reason or '公式或缺少依据'}）。")
+        if not review.writable(result):
+            self._log(f"{result.target.id} 不能勾选（{result.reason or '公式或缺少依据'}）。")
             return
         if result.selected:
             result.selected = False
@@ -2254,8 +2334,8 @@ class App(tk.Tk):
             if has_value(result.target.value):
                 if not messagebox.askyesno(
                         "覆盖确认",
-                        f"{result.target.id} 已有值 {result.target.value}，应填 {fmt_amount(result.amount)}。\n"
-                        "确定允许覆盖该已有值？"):
+                        f"{result.target.id} 已有值 {result.target.value}，应填 {fmt_amount(result.amount, result.target.unit_factor)}。\n"
+                        "确定允许覆盖该已有值？", parent=self):
                     return
                 result.overwrite = True
             result.selected = True
@@ -2265,25 +2345,16 @@ class App(tk.Tk):
     def _select_all_fillable(self):
         if self.busy:
             return
-        added = 0
-        for result in self.results:
-            if result.selected or result.amount is None or result.status == "protected":
-                continue
-            if has_value(result.target.value):
-                continue
-            result.selected = True
-            added += 1
+        added = review.change_selection((r for _, r in self._visible_results()), True)
         self._refresh_tree()
-        self._log(f"已勾选 {added}")
+        self._log(f"当前列表已新增勾选 {added} 项，跳过已有值和未确认字段。")
 
     def _clear_selection(self):
         if self.busy:
             return
-        for result in self.results:
-            result.selected = False
-            result.overwrite = False
+        removed = review.change_selection((r for _, r in self._visible_results()), False)
         self._refresh_tree()
-        self._log("已清空")
+        self._log(f"当前列表已取消勾选 {removed} 项。")
 
     def _allow_overwrite(self):
         if self.busy:
@@ -2291,10 +2362,10 @@ class App(tk.Tk):
         selection = self.tree.selection()
         result = self._current_result()
         if result is None or not result.selected:
-            messagebox.showinfo("请先选择", "请在表格中选中一行已勾选的结果。")
+            messagebox.showinfo("请先选择", "请在表格中选中一行已勾选的结果。", parent=self)
             return
         if not has_value(result.target.value):
-            messagebox.showinfo("无需覆盖", "该单元格当前为空。")
+            messagebox.showinfo("无需覆盖", "该单元格当前为空。", parent=self)
             return
         result.overwrite = True
         self._refresh_row(selection[0])
@@ -2310,14 +2381,15 @@ class App(tk.Tk):
                  f"口径：{'审定' if result.target.basis == 'audited' else '账面'}　"
                  f"口径类型：{result.target.measure}",
                  f"状态：{STATUS_LABEL.get(result.status, result.status)}　方法：{result.method or '-'}",
-                 f"应填值：{fmt_amount(result.amount)}　现有值：{fmt_amount(result.target.value)}　"
-                 f"差额：{fmt_amount(result.difference)}",
+                 f"应填值：{fmt_amount(result.amount, result.target.unit_factor)}　"
+                 f"现有值：{fmt_amount(result.target.value, result.target.unit_factor)}　"
+                 f"差额：{fmt_amount(result.difference, result.target.unit_factor)}",
                  "", "来源科目："]
         for row in result.sources:
             lines.append(f"  {row.code} {row.name}（{row.path or row.name}）期初 {fmt_amount(row.opening)} "
                          f"期末 {fmt_amount(row.ending)} 借 {fmt_amount(row.debit)} 贷 {fmt_amount(row.credit)}")
         lines += ["", "原因：" + (result.reason or "-")]
-        messagebox.showinfo(f"明细 · {result.target.id}", "\n".join(lines))
+        messagebox.showinfo(f"明细 · {result.target.id}", "\n".join(lines), parent=self)
 
     # ---------- 人工指定来源 ----------
 
@@ -2326,10 +2398,10 @@ class App(tk.Tk):
             return
         result = self._current_result()
         if result is None:
-            messagebox.showinfo("请先选择", "请在表格中选中一个目标字段。")
+            messagebox.showinfo("请先选择", "请在表格中选中一个目标字段。", parent=self)
             return
         if result.status == "protected":
-            messagebox.showinfo("公式受保护", "该单元格为公式，不允许写入。")
+            messagebox.showinfo("公式受保护", "该单元格为公式，不允许写入。", parent=self)
             return
         dialog = SourceDialog(self, result, self.rows)
         self.wait_window(dialog)
@@ -2364,7 +2436,7 @@ class App(tk.Tk):
         if self.busy:
             return
         if self.store is None:
-            messagebox.showerror("设置不可用", self._pending_error or "本机设置文件不可读。")
+            messagebox.showerror("设置不可用", self._pending_error or "本机设置文件不可读。", parent=self)
             return
         dialog = AISettingsDialog(self, self.store)
         self.wait_window(dialog)
@@ -2377,9 +2449,10 @@ class App(tk.Tk):
         if self.busy or not self.results or self.scan is None:
             return
         try:
+            excel_source.verify(self.loaded_subject)
             workbook.validate_source_context(self.scan, self.results, self.rows)
         except ValueError as exc:
-            messagebox.showerror("结果已失效", str(exc))
+            messagebox.showerror("结果已失效", str(exc), parent=self)
             return
         path = filedialog.asksaveasfilename(title="导出复核报告", defaultextension=".csv",
                                             filetypes=[("CSV 报告", "*.csv")],
@@ -2392,15 +2465,15 @@ class App(tk.Tk):
             target = workbook.export_report(Path(path), self.results, subject=subject, unit=unit,
                                             warnings=self.scan.warnings if self.scan else ())
         except FileExistsError:
-            messagebox.showerror("文件已存在", "目标文件已存在，请更换文件名。")
+            messagebox.showerror("文件已存在", "目标文件已存在，请更换文件名。", parent=self)
             return
         except OSError as exc:
-            messagebox.showerror("导出失败", str(exc))
+            messagebox.showerror("导出失败", str(exc), parent=self)
             return
         self._log(f"复核报告已导出：{target}")
         self._audit("export_report", path=str(target), subject=subject, unit=unit,
                     fields=len(self.results), selected=sum(1 for r in self.results if r.selected))
-        messagebox.showinfo("已导出", str(target))
+        messagebox.showinfo("已导出", str(target), parent=self)
 
     def _subject_label(self):
         if self.loaded_subject is None:
@@ -2437,7 +2510,7 @@ class App(tk.Tk):
             return
         selected = [result for result in self.results if result.selected]
         if not selected:
-            messagebox.showwarning("尚未勾选", "请先勾选需要写入的字段。")
+            messagebox.showwarning("尚未勾选", "请先勾选需要写入的字段。", parent=self)
             return
         suffix = self.scan.path.suffix
         path = filedialog.asksaveasfilename(title="另存为新的 Excel 文件", defaultextension=suffix,
@@ -2445,10 +2518,20 @@ class App(tk.Tk):
                                             initialfile=f"{self.scan.path.stem}-已填列{suffix}")
         if not path:
             return
+        hidden = len(selected) - sum(item.selected for _, item in self._visible_results())
+        if hidden and not messagebox.askyesno(
+                "筛选外还有已选字段", f"共勾选 {len(selected)} 项，其中 {hidden} 项不在当前列表。"
+                "是否将全部已勾选字段写入副本？", parent=self.tb_review):
+            return
+        loaded_subject = self.loaded_subject
+        issues = workbook.template_context_issues(self.scan, getattr(loaded_subject, "name", ""))
+        if issues and not messagebox.askyesno("模板与账套不一致", "\n".join(issues) +
+                                              "\n仍要按当前账套另存副本吗？", parent=self.tb_review):
+            return
         scan, results, rows = deepcopy(self.scan), deepcopy(self.results), tuple(self.rows)
         subject = self._subject_label()
         self._async(f"正在写入 {len(selected)} 个字段（调用 Excel 重算并逐格校验）…",
-                    lambda: workbook.write_results(scan, results, path, rows=rows),
+                    lambda: workbook.write_results(scan, results, path, rows=rows, source_subject=loaded_subject),
                     lambda output: self._on_written(output, scan, results, subject), guard_context=False)
 
     def _on_written(self, output, scan, results, subject, *, notify=True):
@@ -2461,7 +2544,7 @@ class App(tk.Tk):
                             "sources": result.source_ids}
                            for result in results if result.selected])
         if notify:
-            messagebox.showinfo("写入完成", str(output))
+            messagebox.showinfo("写入完成", str(output), parent=self)
 
     def _audit(self, event, **fields):
         if self.audit is None:
@@ -2471,7 +2554,7 @@ class App(tk.Tk):
             record = self.audit.append(event, **fields)
         except Exception as exc:
             self._log(f"审计日志写入失败：{exc}", error=True)
-            messagebox.showerror("操作未完整留痕", "业务操作可能已完成，但审计日志写入失败。请保留输出和现场，核对日志后再继续。")
+            messagebox.showerror("操作未完整留痕", "业务操作可能已完成，但审计日志写入失败。请保留输出和现场，核对日志后再继续。", parent=self)
             return
         ok, seq, reason = self.audit.verify()
         self._log(f"审计日志已记录（序号 {record['seq']}）：{self.audit.path}")
@@ -2480,16 +2563,16 @@ class App(tk.Tk):
 
     def _verify_audit(self):
         if self.audit is None:
-            messagebox.showerror("不可用", "审计日志未初始化。")
+            messagebox.showerror("不可用", "审计日志未初始化。", parent=self)
             return
         ok, seq, reason = self.audit.verify()
         total = len(self.audit.records())
         if ok:
             status = reason or "哈希链与本机末尾检查点均通过"
-            messagebox.showinfo("审计日志校验", f"共 {total} 条记录：{status}。\n\n{self.audit.path}")
+            messagebox.showinfo("审计日志校验", f"共 {total} 条记录：{status}。\n\n{self.audit.path}", parent=self)
         else:
             messagebox.showerror("审计日志校验", f"第 {seq} 条记录异常：{reason}\n\n{self.audit.path}\n"
-                                             "请保留现场并人工核对，不要覆盖原文件。")
+                                             "请保留现场并人工核对，不要覆盖原文件。", parent=self)
 
 
 class SourceDialog(tk.Toplevel):

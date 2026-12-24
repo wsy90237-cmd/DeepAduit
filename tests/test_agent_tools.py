@@ -11,7 +11,7 @@ from openpyxl import Workbook
 
 from openpyxl import load_workbook
 
-from tb_autofill import agent_tools, audit_index, matching
+from tb_autofill import agent_checkpoints, agent_tools, audit_index, matching
 from tb_autofill.agent import ProjectSnapshot
 from tb_autofill.models import JournalRows, LedgerRow, PaperData, Subject
 
@@ -82,6 +82,19 @@ class AgentToolTests(unittest.TestCase):
         value = self.call("get_account_facts", {"codes": ["1001"]})
         self.assertEqual(value["data"]["accounts"][0]["ending"], "100")
 
+    def test_search_counts_all_matches_after_level_filter(self):
+        self.ctx.rows.extend([
+            LedgerRow("100201", "银行存款甲", level=2),
+            LedgerRow("100202", "银行存款乙", level=2),
+        ])
+        value = self.call("search_accounts", {"query": "银行", "level": 2, "limit": 1})
+        data = value["data"]
+        self.assertIn("匹配到 2 个科目，返回 1 个", value["summary"])
+        self.assertEqual((data["total"], data["returned"], data["truncated"]), (2, 1, True))
+        self.assertEqual([item["code"] for item in data["accounts"]], ["100201"])
+        empty = self.call("search_accounts", {"query": "无匹配"})["data"]
+        self.assertEqual((empty["total"], empty["returned"], empty["truncated"]), (0, 0, False))
+
     def test_run_tb_ai_fill_returns_cleanly_when_no_batch(self):
         self.call("scan_template")
         value = self.call("run_tb_ai_fill")
@@ -130,6 +143,80 @@ class AgentToolTests(unittest.TestCase):
         self.assertTrue(output.exists())
         self.assertTrue(any(item["kind"] == "tb" for item in self.ctx.artifacts))
         self.assertTrue(self.ctx.tb_exported)
+        self.assertEqual(value["data"]["balance_status"], "unverified")
+
+    def test_saved_copy_and_pending_report_survive_failed_balance_readback_and_resume(self):
+        output = self.root / "out" / "tb.xlsx"
+        output.parent.mkdir()
+        checkpoint = agent_checkpoints.save("run", {}, self.ctx, {"sequence": 1},
+                                            target=self.root / "checkpoint.json")
+        record = agent_checkpoints.load(checkpoint)
+        exports = {}
+        tool_runtime = runtime(output)
+        tool_runtime.checkpoint_export_path = lambda path: agent_checkpoints.track_export(
+            checkpoint, record, self.ctx, exports, "tb", "before", path)
+
+        def fake_write(_scan, _results, path, **_kwargs):
+            shutil.copyfile(self.template, path)
+            return path
+
+        with patch.object(agent_tools.workbook, "write_results", side_effect=fake_write), \
+                patch.object(agent_tools.workbook, "tb_balance_checks", side_effect=OSError("合成回读失败")):
+            value = self.registry.call("export_tb_copy", {}, self.ctx, tool_runtime)
+        agent_checkpoints.track_export(checkpoint, record, self.ctx, exports, "tb", "after", None)
+        self.assertTrue(value["ok"], value)
+        self.assertTrue(output.exists())
+        self.assertIn("回读失败", value["summary"])
+        self.assertEqual(value["data"]["balance_status"], "read_failed")
+        self.assertIn(agent_tools.TB_BALANCE_READ_GAP, value["warnings"])
+        report = output.with_name("tb-待处理.csv")
+        self.assertIn(agent_tools.TB_BALANCE_READ_GAP, report.read_text(encoding="utf-8-sig"))
+
+        restored = self.ctx.snapshot.context()
+        saved = agent_checkpoints.load(checkpoint)
+        agent_checkpoints.restore(saved, restored)
+        self.assertEqual(saved["pending_exports"], {})
+        self.assertTrue(restored.tb_exported)
+        self.assertIn(agent_tools.TB_BALANCE_READ_GAP, restored.gaps)
+        artifact = next(item for item in restored.artifacts if item["kind"] == "tb")
+        self.assertEqual(artifact["balance_status"], "read_failed")
+        self.assertTrue(artifact["sha256"])
+        result = self.registry.call("get_project_context", {}, restored, runtime())
+        self.assertEqual(result["data"]["artifacts"][0]["balance_status"], "read_failed")
+
+    def test_pre_save_balance_regression_still_blocks_output(self):
+        output = self.root / "out" / "regression.xlsx"
+        output.parent.mkdir()
+        with patch.object(agent_tools.workbook, "write_results",
+                          side_effect=agent_tools.workbook.TBBalanceRegression([])), \
+                patch.object(agent_tools.workbook, "tb_balance_checks") as readback:
+            value = self.call("export_tb_copy", {}, path=output)
+        self.assertFalse(value["ok"])
+        readback.assert_not_called()
+        self.assertFalse(self.ctx.tb_exported)
+        self.assertEqual(self.ctx.artifacts, [])
+        self.assertFalse(output.exists())
+
+    def test_balance_status_distinguishes_confirmed_checks_and_unverified_totals(self):
+        output = self.root / "out" / "tb.xlsx"
+        output.parent.mkdir()
+        self.call("scan_template")
+        target = self.ctx.results[0].target
+
+        def fake_write(_scan, _results, path, **_kwargs):
+            shutil.copyfile(self.template, path)
+            return path
+
+        for difference, status in (
+            (Decimal("0"), "balanced"), (Decimal("25"), "unbalanced"), (None, "unverified"),
+        ):
+            with self.subTest(status=status):
+                self.ctx = context(self.template)
+                check = (target.sheet, target.period, target.basis, "借贷余额", ("B5", "C5"), difference)
+                with patch.object(agent_tools.workbook, "write_results", side_effect=fake_write), \
+                        patch.object(agent_tools.workbook, "tb_balance_checks", return_value=[check]):
+                    value = self.call("export_tb_copy", {}, path=output.with_stem(status))
+                self.assertEqual(value["data"]["balance_status"], status)
 
     def test_export_tb_copy_refuses_original_template(self):
         self.call("scan_template")
@@ -144,18 +231,33 @@ class AgentToolTests(unittest.TestCase):
 
     def test_company_overview_uses_independent_period_amounts_and_preserves_missing_values(self):
         figures = [
+            LedgerRow("1601", "固定资产", opening=Decimal("1000"), ending=Decimal("1200")),
+            LedgerRow("1602", "累计折旧", direction="贷", opening=Decimal("200"), ending=Decimal("300")),
             LedgerRow("6001", "主营业务收入", direction="贷", is_profit_loss=True,
                       ending=Decimal("0"), credit=Decimal("5000"), period_amount=Decimal("900"),
                       previous_period_amount=Decimal("750")),
+            LedgerRow("6051", "其他业务收入", direction="借", is_profit_loss=True,
+                      period_amount=Decimal("40"), previous_period_amount=Decimal("25")),
             LedgerRow("6401", "主营业务成本", is_profit_loss=True,
                       ending=Decimal("0"), debit=Decimal("300")),
         ]
         summary = agent_tools.company_overview(figures, ())
         reports = {item["index_no"]: item for item in summary["projects"]}
-        self.assertEqual(reports["4-010"]["period"], "900")
-        self.assertEqual(reports["4-010"]["change"], "150")
+        self.assertEqual(reports["1-280"]["ending"], "900")
+        self.assertEqual(reports["1-280"]["change"], "100")
+        self.assertEqual(reports["4-010"]["period"], "860")
+        self.assertEqual(reports["4-010"]["change"], "135")
         self.assertIsNone(reports["5-010"]["period"])
         self.assertIsNone(reports["5-010"]["change"])
+        self.ctx.rows = figures
+        listed = self.call("list_report_projects")["data"]
+        directions = {"1-280": "借", "4-010": "贷", "5-010": "借"}
+        for item in listed["projects"]:
+            overview = reports[item["index_no"]]
+            key = "period" if item["is_profit_loss"] else "ending"
+            self.assertEqual((item["total"], item["direction"]), (overview[key], directions[item["index_no"]]))
+        limited = self.call("list_report_projects", {"limit": 1})["data"]
+        self.assertEqual((limited["total"], limited["returned"], limited["truncated"]), (3, 1, True))
 
     def test_search_knowledge_returns_citation_ids(self):
         value = self.call("search_knowledge", {"query": "收入确认 控制权转移", "limit": 3})

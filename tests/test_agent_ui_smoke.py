@@ -46,6 +46,14 @@ def make_template(path):
     book.close()
 
 
+def balanced_checks_for(_path, scan):
+    """让本地合成模板在“已核验平衡”路径上运行；真实检查逻辑由 workbook 测试覆盖。"""
+    keys = {(field.sheet, field.period, field.basis)
+            for field in scan.fields if field.measure == "balance"}
+    return [(sheet, period, basis, "借贷余额", ("B2", "B3"), Decimal("0"))
+            for sheet, period, basis in sorted(keys)]
+
+
 def ledger_rows():
     return [
         LedgerRow("1001", "库存现金", path="库存现金", opening=Decimal("50"),
@@ -216,7 +224,7 @@ class AgentUiSmokeTests(unittest.TestCase):
         self.stack.enter_context(patch.object(agent_tools.workbook, "write_results",
                                               side_effect=fake_write_results))
         self.stack.enter_context(patch.object(agent_tools.workbook, "tb_balance_checks",
-                                              return_value=[]))
+                                              side_effect=balanced_checks_for))
         self.stack.enter_context(patch.object(agent_tools.workbook, "export_report",
                                               side_effect=fake_export_report))
 
@@ -324,6 +332,8 @@ class AgentUiSmokeTests(unittest.TestCase):
             retry_path=retry_path,
             record=app.agent_run_record,
             chat_text=app.agent_chat.get("1.0", "end"),
+            delivery_buttons=tuple(child.cget("text") for child in app.agent_chat.winfo_children()
+                                   if isinstance(child, gui.ttk.Button)),
             periods=app._periods(),
             review_ready="disabled" not in app.agent_review_btn.state(),
             artifact_rows=tuple(app.agent_artifacts.item(item, "values")
@@ -424,6 +434,8 @@ class AgentUiSmokeTests(unittest.TestCase):
         self.stack.enter_context(patch.object(gui.knowledge, "LocalLibrary"))
         self.stack.enter_context(patch.object(agent_ui.ai.DeepSeekClient, "from_store", return_value=client))
         self.stack.enter_context(patch.object(agent_ui, "_ask_approval", side_effect=approve))
+        self.stack.enter_context(patch.object(agent_tools.workbook, "tb_balance_checks",
+                                              side_effect=balanced_checks_for))
 
         def write_synthetic(scan, results, output, *, rows, allow_empty, **_kwargs):
             writes = agent_tools.workbook.planned_writes(scan, results, rows=rows, allow_empty=allow_empty)
@@ -508,6 +520,9 @@ class AgentUiSmokeTests(unittest.TestCase):
         reopened.geometry("1450x660")
         reopened.update()
         side = reopened.agent_side_area
+        self.assertFalse(side.winfo_ismapped())
+        reopened.agent_arrange(toggle=True)
+        reopened.update()
         self.assertTrue(side.winfo_ismapped())
         self.assertLess(side.canvas.yview()[1], 1.0)
         side.canvas.yview_moveto(1.0)
@@ -515,11 +530,12 @@ class AgentUiSmokeTests(unittest.TestCase):
 
         reopened.geometry("1060x660")
         reopened.update()
-        self.assertFalse(side.winfo_ismapped())
-        self.assertTrue(reopened.agent_input.winfo_ismapped())
+        self.assertTrue(side.winfo_ismapped())
+        self.assertFalse(reopened.agent_input.winfo_ismapped())
         reopened.agent_arrange(toggle=True)
         reopened.update()
-        self.assertTrue(side.winfo_ismapped())
+        self.assertFalse(side.winfo_ismapped())
+        self.assertTrue(reopened.agent_input.winfo_ismapped())
 
     def test_chat_keeps_user_messages_in_bubbles_and_drops_template_button(self):
         self.stack.enter_context(patch.dict(os.environ, {
@@ -547,8 +563,34 @@ class AgentUiSmokeTests(unittest.TestCase):
         self.assertEqual(app.bind_all("<MouseWheel>"), "",
                          "滚轮不应再全局绑定：指针划到子控件会解绑整页")
         preview = app.agent_send_preview.cget("text")
-        self.assertIn("条科目余额", preview)
+        self.assertIn("科目余额", preview)
         self.assertIn("model.invalid", preview)
+        self.assertFalse(app.agent_send_preview.winfo_ismapped())
+        app.agent_scope_btn.invoke()
+        app.update()
+        self.assertTrue(app.agent_send_preview.winfo_ismapped())
+        self.assertTrue(app.agent_scope_btn.cget("text").endswith("▴"))
+        app.agent_scope_btn.invoke()
+        self.assertTrue(app.agent_scope_btn.cget("text").endswith("▾"))
+        app.agent_input.insert("1.0", "明细\n" * 8)
+        app.update()
+        self.assertEqual(int(app.agent_input.cget("height")), 6)
+        app.agent_input.delete("1.0", "end")
+        app.agent_input.insert("1.0", "你好")
+        app.update()
+        self.assertEqual(int(app.agent_input.cget("height")), 2)
+        self.assertIn("本地处理", app.agent_scope_btn.cget("text"))
+        with patch.object(agent_ui, "start") as start:
+            app.agent_start_btn.invoke()
+        start.assert_not_called()
+        self.assertEqual(app.agent_chat.get("1.0", "end").strip(), "你好。今天想先核对哪一项？")
+        app.update()
+        self.assertFalse(app.agent_shortcuts.winfo_ismapped())
+        active_top = app.agent_composer.winfo_rooty()
+        agent_ui._clear(app)
+        app.update()
+        self.assertTrue(app.agent_shortcuts.winfo_ismapped())
+        self.assertLess(app.agent_composer.winfo_rooty(), active_top)
         agent_ui._append_message(app, "me", "做个实收资本的底稿")
         app.update()
         self.assertEqual(len(app.agent_bubbles), 1)
@@ -644,7 +686,7 @@ class AgentUiSmokeTests(unittest.TestCase):
         app.update()
         if app.agent_avatar_photo is None:
             self.skipTest("本机无法生成头像图片")
-        self.assertIn(theme.FAMILY["display"], str(app.agent_chat.tag_cget("agent", "font")))
+        self.assertIn(theme.FAMILY["body"], str(app.agent_chat.tag_cget("agent", "font")))
 
         app.agent_running = True
         agent_ui._append_message(app, "agent", "先说结论。")
@@ -667,7 +709,7 @@ class AgentUiSmokeTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse([item for item in canvas.find_all() if canvas.type(item) == "oval"])
 
-    def test_returning_home_shows_new_greeting_after_opening_selector(self):
+    def test_launch_into_chat_with_only_data_and_settings(self):
         def isolated_settings(app):
             app.store = self._fake_store()
             app._pending_error = ""
@@ -680,15 +722,17 @@ class AgentUiSmokeTests(unittest.TestCase):
             except tk.TclError as exc:
                 self.skipTest(str(exc))
             self.addCleanup(_dispose, app)
-            first = app.home_greeting.get()
+            self.assertEqual(app.active_page, "agent")
+            self.assertEqual(set(app.nav_buttons), {"agent", "papers", "security"})
+            self.assertFalse(hasattr(app, "home_entity"))
+            self.assertIn("科目余额表", app.agent_intro.cget("text"))
+            workspace.navigate(app, "papers")
+            self.assertEqual(app.page_title.get(), "账套数据")
+            workspace.navigate(app, "security")
             app.home_select.invoke()
             self.assertEqual(app.home_source.winfo_manager(), "grid")
             workspace.navigate(app, "agent")
-            workspace.navigate(app, "tb")
-            self.assertNotEqual(app.home_greeting.get(), first)
-            self.assertFalse(app.home_source.winfo_manager())
-            app.home_select.invoke()
-            self.assertEqual(app.home_source.winfo_manager(), "grid")
+            self.assertFalse(app.page_header.winfo_manager())
 
     def test_tb_only_run_exports_copy_and_pending_list_in_real_app(self):
         run = self._run_agent(
@@ -716,8 +760,8 @@ class AgentUiSmokeTests(unittest.TestCase):
         self.assertEqual(run.result.error, "")
         self.assertNotEqual(run.result.status, "error")
         self.assertIn("已完成", run.state)
-        self.assertIn("已写入：", run.chat_text)
-        self.assertIn("TB 副本", run.chat_text)
+        self.assertNotIn("已写入：", run.chat_text)
+        self.assertEqual(run.delivery_buttons, ("查看 2 个文件",))
 
     def test_workpaper_only_does_not_require_user_tb_template(self):
         run = self._run_agent(
@@ -764,10 +808,16 @@ class AgentUiSmokeTests(unittest.TestCase):
             replies=[
                 reply([tool_call("prepare_workpaper", {"index_no": "1-010"}, "prepare")]),
                 reply([tool_call("export_workpaper", {"index_no": "1-010"}, "export")]),
-                reply([tool_call("finish", {"status": "done", "summary": "已导出"}, "finish")]),
+                reply([tool_call("finish", {"status": "done",
+                                           "summary": r"货币资金已导出。文件 C:\私有目录\底稿.xlsx"}, "finish")]),
             ])
         self.assertEqual(run.result.status, "done", run.result.error)
         self.assertEqual(len(run.denied_paths), 3)
+        history = json.loads(run.client.sent[-1])
+        self.assertEqual(history[1], {"role": "user", "content": "制作货币资金底稿"})
+        self.assertEqual(history[2]["role"], "assistant")
+        self.assertIn("货币资金已导出", history[2]["content"])
+        self.assertNotIn("私有目录", history[2]["content"])
         self.assertEqual(len(set(run.denied_paths)), 3)
         artifact, = run.result.artifacts
         path = Path(artifact["path"])
