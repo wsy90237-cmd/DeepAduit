@@ -246,8 +246,14 @@ def start(app, text, paths, outputs):
     period = agent_ui._requested_period(re.sub(r"匹配\s*(?:TB|模板)?", "核对", text, flags=re.I))
     app.agent_paper_request = None
     app.annual_requested = agent_ui._annual_request(text)
-    app.annual_local = bool(re.search(r"(?:本地|本机)(?:运行|试跑|生成|编制|做|处理|核查)", text))
-    app.annual_trial = bool(re.search(r"(?:本地|本机)试跑", text))
+    app.annual_local = agent_ui._local_only(text)
+    app.annual_trial = app.annual_requested and "试跑" in text
+    app.annual_letters = agent_ui._letter_request(text)
+    app.letters_only = bool(app.annual_letters and not app.annual_requested)
+    if app.letters_only:
+        app.annual_local = app.annual_trial = app.annual_requested = True
+    app.trial_snapshot = None
+    app.annual_deepseek = bool(re.search("deepseek", text, re.I))
 
     def proceed():
         app.ledger_pending = None
@@ -304,7 +310,7 @@ def start(app, text, paths, outputs):
         app._async("正在查找账套…", lambda: find_subjects(text, folder, install, known), found,
                    on_error=lambda exc: _error(app, exc))
 
-    if app.scan is not None:
+    if app.scan is not None and not app.annual_trial:
         _ask(app, "重新匹配将清除当前 TB 复核选择，是否继续？", ["继续匹配"],
              lambda value: proceed() if value == "继续匹配" else _say(app, "已保留当前结果。"))
     else:
@@ -345,6 +351,9 @@ def _files(app, paths, period):
 
     def identified(result):
         template, files, candidates = result
+        trial = getattr(app, "annual_trial", False) is True
+        if trial and (template or len(files) < 2 and not candidates):
+            return _error(app, "独立试跑需要同年度的余额表和序时簿，暂不使用外部模板。当前账套未更改。")
         if not files:
             if not app.loaded_subject:
                 return _error(app, "请把 TB 模板和余额表一起拖入，或先告诉我鼎信诺账套名。")
@@ -358,7 +367,7 @@ def _files(app, paths, period):
                 return _balance_only(app, path, period, template)
             other = candidates[index]
             pair = [path, other] if role == "balance" else [other, path]
-            _excel(app, pair, period, template, fallback=path if role == "balance" else None)
+            _excel(app, pair, period, template, fallback=path if role == "balance" and not trial else None)
 
         if not candidates and role == "journal":
             subject = app.loaded_subject
@@ -368,7 +377,7 @@ def _files(app, paths, period):
         if len(candidates) <= 1:
             return select(0)
         labels = [p.name for p in candidates]
-        if role == "balance":
+        if role == "balance" and not trial:
             labels.append("仅使用余额表")
         _choose(app, "同一目录有多份候选，哪份与这张表配套？", labels, select)
 
@@ -434,7 +443,9 @@ def _confirm_excel(app, source, period, template, choices=None, approved=()):
                 app.template_var.set(str(template))
             if period:
                 app.period_var.set(period)
-            return agent_ui._annual_job(app, authorized=authorized, approved_client=client)
+            extra = getattr(app, "annual_letters", None)
+            return agent_ui._annual_job(app, authorized=authorized, approved_client=client,
+                                        **({"letters": extra} if extra else {}))
         _match(app, template, period)
 
     if annual and not approved and len(source.fingerprints) == 2:

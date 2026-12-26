@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from copy import copy
 from pathlib import Path
 import os
 from uuid import uuid4
@@ -87,6 +88,7 @@ class Sheet:
 
     def __init__(self, book, title, widths):
         self.ws = book.create_sheet(title)
+        self._styles = {}
         self.ws.sheet_view.showGridLines = False
         for index, width in enumerate(widths, 1):
             self.ws.column_dimensions[get_column_letter(index)].width = width
@@ -115,15 +117,23 @@ class Sheet:
         cell = self.ws.cell(row=row, column=column, value=value)
         if isinstance(value, str):
             cell.data_type = "f" if formula else "s"
-        cell.font, cell.alignment = font, align
-        if border:
-            cell.border = BOX
-        if fill is not None:
-            cell.fill = fill
-        if money and (formula or isinstance(value, (int, float, Decimal))) and not isinstance(value, bool):
-            cell.number_format = MONEY_FORMAT
-        if percent:
-            cell.number_format = PERCENT_FORMAT
+        numeric = money and (formula or isinstance(value, (int, float, Decimal))) and not isinstance(value, bool)
+        fmt = PERCENT_FORMAT if percent else MONEY_FORMAT if numeric else None
+        # 样式索引只在本工作簿有效。复制数组，避免后续改动影响别的单元格。
+        key = (id(font), id(align), id(fill), border, fmt)
+        fresh = cell._style is None
+        if fresh and key in self._styles:
+            cell._style = copy(self._styles[key][0])
+        else:
+            cell.font, cell.alignment = font, align
+            if border:
+                cell.border = BOX
+            if fill is not None:
+                cell.fill = fill
+            if fmt:
+                cell.number_format = fmt
+            if fresh:
+                self._styles[key] = (copy(cell._style), font, align, fill)
         if height:
             self.ws.row_dimensions[row].height = height
         return cell
@@ -190,6 +200,7 @@ def group_accounts(rows, paper, resolve):
 def detail_rows(rows, account):
     """只列直接子级，避免多层汇总与明细重复计数；无子级时列本科目。"""
     children = [row for row in rows if account.path and row.level == account.level + 1
+                and row.code.startswith(account.code)
                 and row.path.rpartition("/")[0] == account.path]
     if children:
         return sorted(children, key=lambda item: item.code)
@@ -197,7 +208,7 @@ def detail_rows(rows, account):
 
 
 def consistency(accounts, rows, *, is_pl=None):
-    """损益按实际导出的层级逐级核对，余额核对直接子级；缺失值不能充当零。"""
+    """损益与余额均核对到末级，缺失值不能充当零。"""
     gap = Decimal("0")
     missing = False
     for account in accounts:
@@ -210,8 +221,7 @@ def consistency(accounts, rows, *, is_pl=None):
             lines = detail_rows(rows, parent_row)
             if len(lines) == 1 and lines[0] is parent_row:
                 continue
-            if occurrence:
-                pending.extend(lines)
+            pending.extend(lines)
             keys = (("period_amount", "previous_period_amount") if parent_row.previous_period_amount is not None else
                     ("period_amount",)) if occurrence else ("opening", "debit", "credit", "ending")
             for key in keys:
@@ -441,20 +451,6 @@ def _leaf_rows(rows, account):
     return [account] if children == [account] else [leaf for child in children for leaf in _leaf_rows(rows, child)]
 
 
-def _book_detail_rows(meta, account):
-    auxiliary = [row for row in meta.get("auxiliary", ()) if row.account_code == account.code]
-    if auxiliary:
-        return sorted(auxiliary, key=lambda row: (row.name, row.code))
-    children = detail_rows(meta["rows"], account)
-    if children == [account]:
-        return children
-    codes = {row.account_code for row in meta.get("auxiliary", ())}
-    if any(line.code in codes for line in meta["rows"]
-           if account.path and line.path.startswith(account.path + "/")):
-        return [line for child in children for line in _book_detail_rows(meta, child)]
-    return children
-
-
 def _period_detail_sheet(book, meta, accounts, *, index_no, audit_total):
     titles = ("取数标记", "科目编号", "上级科目名称", "项目名称", "借/贷",
               *(f"{month}月发生额" for month in range(1, 13)),
@@ -472,7 +468,7 @@ def _period_detail_sheet(book, meta, accounts, *, index_no, audit_total):
     cutoff = meta["rows"][0].month
     for account in accounts:
         first = row
-        for line in _leaf_rows(meta["rows"], account):
+        for line in meta["leaves"][account.code]:
             months = tuple(getattr(line, "monthly_amounts", ()))
             months = months if len(months) == 12 else (None,) * 12
             current, previous = period_amount(line), _amount(getattr(line, "previous_period_amount", None))
@@ -537,7 +533,7 @@ def _detail_sheet(book, meta, accounts, *, is_pl, index_no, audit_total):
     if is_pl:
         return _period_detail_sheet(book, meta, accounts, index_no=index_no, audit_total=audit_total)
     columns = len(DETAIL_COLUMNS)
-    widths = (13, 14, 20, 30, 6) + (20,) * 14 + (12,)
+    widths = (24, 21, 36, 40, 6) + (20,) * 14 + (12,)
     sheet = Sheet(book, f"{index_no} 明细表", widths)
     row = sheet.header_block(meta, columns=columns, title=f"{meta['name']}账项明细表",
                              index_no=f"{index_no}-1", page=3)
@@ -546,16 +542,20 @@ def _detail_sheet(book, meta, accounts, *, is_pl, index_no, audit_total):
     sheet.ws.row_dimensions[row].height = 46
     row += 1
     subtotal_rows = []
+    sources = {item.code: item for item in meta["rows"]}
+    auxiliary = {}
+    for item in sorted(meta["auxiliary"], key=lambda item: (item.name, item.code)):
+        auxiliary.setdefault(item.account_code, []).append(item)
     for account in accounts:
-        lines = _book_detail_rows(meta, account)
+        lines = [line for leaf in meta["leaves"][account.code] for line in auxiliary.get(leaf.code, (leaf,))]
         block = []
         for line in lines:
             opening, debit, credit, ending = (_amount(getattr(line, field)) for field in ("opening", "debit", "credit", "ending"))
             if hasattr(line, "account_code"):
                 code = line.account_code
-                source = next(item for item in meta["rows"] if item.code == code)
+                source = sources[code]
                 marker = f"辅助核算:{code}/{line.type_code}/{line.code}"
-                parent = f"{line.account_name} / {line.type_name}"
+                parent = f"{source.path or line.account_name} / {line.type_name}"
                 display_code = f"{dxn_code(code, source.level)} / {line.code}"
             else:
                 marker = f"1:K{dxn_code(line.code, line.level)}"
@@ -565,10 +565,11 @@ def _detail_sheet(book, meta, accounts, *, is_pl, index_no, audit_total):
                       f"\\{parent}" if parent else "", line.name, line.direction,
                       opening, None, opening, None, None, debit, credit, None, None,
                       ending, None, ending, None, None, f"{index_no}-1")
+            height = min(405, 18 * max(1 + len(marker) // 22, 1 + len(parent) // 17, 1 + len(line.name) // 19) + 4)
             for column, value in enumerate(values, 1):
                 money = 6 <= column <= 19
                 sheet.cell(row, column, value, align=CENTER if column in (1, 2, 5) else
-                           (LEFT if column in (3, 4) else RIGHT), money=money, height=22)
+                           (LEFT if column in (3, 4) else RIGHT), money=money, height=height)
             block.append(row)
             row += 1
         subtotal = row
@@ -772,15 +773,13 @@ def _metadata_sheet(book, meta, index_no):
     return sheet
 
 
-def _journal_detail_checks(rows, accounts, journal):
+def _journal_detail_checks(rows, accounts, journal, *, leaves=None):
     label = '序时账与末级科目发生额'
     if journal is None or not getattr(journal, 'complete', True):
         return [(label, '未核对', '序时账未读取或读取范围不完整。')]
-    roots = {account.code for account in accounts}
-    paths = {account.path for account in accounts if account.path}
-    scoped = [row for row in rows if row.code in roots or row.path.split('/')[0] in paths]
-    parents = {row.path.rpartition('/')[0] for row in scoped if '/' in row.path}
-    leaves = {row.code: row for row in scoped if row.path not in parents}
+    if leaves is None:
+        leaves = [line for account in accounts for line in _leaf_rows(rows, account)]
+    leaves = {row.code: row for row in leaves}
     totals = {}
     issues = []
     unknown = set()
@@ -1014,8 +1013,9 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
     if any(account not in valid_accounts for account in grouped):
         raise ValueError("指定科目不属于当前账套的已确认报表项目。")
     is_pl = bool(getattr(grouped[0], "is_profit_loss", False)) or index_no.startswith(("4-", "5-"))
+    leaves_by_account = {account.code: _leaf_rows(rows, account) for account in grouped}
     for account in grouped:
-        for line in [account, *detail_rows(rows, account)]:
+        for line in [account, *leaves_by_account[account.code]]:
             if line.direction not in ("借", "贷"):
                 raise ValueError(f"科目 {line.code} 缺少明确的借贷方向。")
             if not is_pl and any(_amount(getattr(line, key)) is None for key in ("opening", "debit", "credit", "ending")):
@@ -1024,7 +1024,7 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
     materials = paper_materials.for_paper(index_no, name, enterprise=rows[0].subject_id.startswith("excel-"))
     pending = paper_materials.pending(materials)
     consistent, gap = consistency(grouped, rows, is_pl=is_pl)
-    has_detail = any(detail_rows(rows, account) != [account] for account in grouped)
+    has_detail = bool(auxiliary) or any(detail_rows(rows, account) != [account] for account in grouped)
     direction = presentation_direction(paper, grouped)
     total = totals(grouped, direction)
     notes = narrative.get("guide_notes") or baseline_notes(
@@ -1037,8 +1037,8 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
         "prepared_by": prepared_by, "reviewed_by": reviewed_by,
         "date": when or WAIT, "standard": standard, "rows": rows,
         "accounts": grouped, "presentation_direction": direction, "is_pl": is_pl,
-        "auxiliary": auxiliary,
-        "auxiliary_checks": tuple(paper_data.auxiliary_checks) if paper_data is not None and not is_pl else (),
+        "auxiliary": auxiliary, "leaves": leaves_by_account,
+        "auxiliary_checks": tuple(paper_data.auxiliary_checks) if paper_data is not None else (),
         "source": "金额来源：本机账套（" + (("序时簿结转核对，缺失留空" if rows[0].subject_id.startswith("excel-") else "独立发生额") if is_pl else "科目余额") + ("、已选客商辅助核算" if auxiliary else "") + "）",
         "audit_notes": notes,
         "procedure_notes": narrative.get("procedure_notes") or [],
@@ -1061,7 +1061,7 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
     sheet_state = paper_sheets.facts(rows, journal)
     sheet_state.update(primary_accounts=grouped, rows=rows, report_total=total["period"] if is_pl else total["ending"], is_pl=is_pl,
                        auxiliary=auxiliary, presentation_direction=direction)
-    leaves = [line for account in grouped for line in detail_rows(rows, account)]
+    leaves = [line for lines in leaves_by_account.values() for line in lines]
     extras = list(paper_sheets.for_category(_category_of(index_no, name), sheet_state)) if full else []
     if sheet_drop:
         mandatory = {spec[0] for spec in paper_sheets.BASE}
@@ -1072,6 +1072,8 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
             extras.append(spec)
     if any(spec[0] == "分析程序表" for spec in extras):
         extras = [spec for spec in extras if spec[0] != "费用明细及分析表"]
+    if is_pl and auxiliary:
+        extras.append(paper_sheets.PL_AUXILIARY)
     extras = tuple(extras)
     analysis_accounts = list({row.code: row for row in [*grouped, *leaves]}.values())
     movements = paper_sheets.movement_rows(analysis_accounts)
@@ -1144,15 +1146,15 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
             spec = (spec[0], spec[1], spec[2] + " " + scope_note, spec[3], spec[4])
         else:
             data = paper_sheets.prefill(title, sheet_state, leaves)
-            if title in {"账龄分析表", "函证信息汇总表", "往来账龄分析表"} and not auxiliary:
-                spec = (spec[0], spec[1], spec[2] + " 未取得明确选择的客商核算项目，本表不以科目名称代填客商。", *spec[3:])
+            if title in {"账龄分析表", "函证信息汇总表", "往来账龄分析表"} and (not data or len(data) < len(auxiliary)):
+                spec = (spec[0], spec[1], spec[2] + " 未明确客商的分项未列入，请另核对账项明细表。", *spec[3:])
         _extra_sheet(book, meta, spec, index_no=index_no, page=offset, rows_data=data)
     if pick_source:
         meta["pick_source"] = pick_source
     meta["review_page"] = 8 + len(extras)
     checks = list(_self_checks(consistent, gap, picks, prepared_by, reviewed_by, has_detail=has_detail, is_pl=is_pl,
                                journal_available=journal is not None))
-    checks.extend(_journal_detail_checks(rows, grouped, journal))
+    checks.extend(_journal_detail_checks(rows, grouped, journal, leaves=leaves))
     for check in meta["auxiliary_checks"]:
         checks.append((f"客商明细与科目 {check.get('account_code', '')} 核对",
                        {"matched": "相符", "difference": "差异", "missing": "待补来源", "ambiguous": "维度歧义"}.get(check.get("status"), "待核实"),

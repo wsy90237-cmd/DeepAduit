@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -38,6 +39,8 @@ class InvestigationLoopTests(unittest.TestCase):
             {"content": "伪造结论", "tool_calls": []}]
         notes = audit_job._investigate(*self.args)
         self.assertEqual(len(notes), 3)
+        self.assertIn("模型响应 3/3 轮，模型已复核候选条数", notes[0])
+        self.assertIn("已查 2 项，命中 1 项，选出 3 条分录，涉及 3 张凭证", notes[0])
         self.assertIn("未命中", notes[1])
         self.assertIn("第24行", notes[2])
         self.assertNotIn("伪造结论", str(notes))
@@ -88,3 +91,29 @@ class InvestigationLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "停止"):
             audit_job._investigate(*self.args, verify=Mock(side_effect=[None, ValueError("停止")]))
         self.client.chat_tools.assert_called_once()
+
+    def test_ranked_rows_prefer_other_vouchers_and_do_not_repeat_original_lines(self):
+        source = self.args[0]
+        # 负数凭证含多行，按金额取代表行。抽查时优先覆盖另一批凭证。
+        line = source.entries[0]
+        source.entries += tuple(replace(line, line=str(i), debit=-i) for i in range(90, 94))
+        self.client.chat_tools.side_effect = [
+            {"tool_calls": [request("negative"), request("sample"), request("sample", "2-070")]},
+            {"tool_calls": []}]
+        notes = audit_job._investigate(*self.args)
+        self.assertIn("选出 7 条分录，涉及 7 张凭证", notes[0])
+        self.assertIn("第93行", notes[1])
+        self.assertNotIn("第92行", str(notes))
+        self.assertEqual(str(notes).count("第93行"), 1)
+
+    def test_overlap_is_not_reported_as_missing_and_failure_is_visible(self):
+        source = self.args[0]
+        line = source.entries[0]
+        source.entries = (replace(line, debit=-1),)
+        self.client.chat_tools.side_effect = [
+            {"tool_calls": [request("negative"), request("sample")]}, ai.AIError("私密信息")]
+        notes = audit_job._investigate(*self.args)
+        self.assertIn("模型响应 1/2 轮，模型复核中断", notes[0])
+        self.assertNotIn("私密信息", str(notes))
+        self.assertIn("原行已在前项列出", notes[2])
+        self.assertNotIn("未命中", notes[2])

@@ -24,6 +24,7 @@ class BatchImportTests(unittest.TestCase):
         app.withdraw()
         app._context_revision, app.busy, app.loaded_subject = 0, False, None
         app.store = SimpleNamespace(data={"ai_enabled": True})
+        app._audit = Mock()
         app._async = lambda _, work, done, on_error: done(work())
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)

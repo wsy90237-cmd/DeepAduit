@@ -65,7 +65,7 @@ SPECS = {
         ("函证信息汇总表", (("序号", 6, NUM), ("单位名称", 28, TEXT), ("期末余额", 16, MONEY),
                             ("发函金额", 16, MONEY), ("回函金额", 16, MONEY),
                             ("是否相符", 10, TEXT), ("替代程序", 28, TEXT)),
-         "按期末余额由大到小预填前 10 户，发函与回函情况现场登记；未回函执行替代程序。", 12, None),
+         "按余额绝对值列示全部明确客商分项。同户多项须核对范围后再发函，未回函执行替代程序。", 12, None),
         ("替代测试表", (("单位名称", 26, TEXT), ("合同/订单", 22, TEXT), ("发票", 18, TEXT),
                         ("发运或验收单", 20, TEXT), ("回款记录", 22, TEXT), ("结论", 16, TEXT)),
          "对未函证或未回函的往来余额，检查合同、发票、发运与回款等支持性文件。", 12, None),
@@ -124,11 +124,11 @@ SPECS = {
          "检查公司章程、验资报告、股东会决议与工商登记资料。", 10, None),
     ),
     "revenue": (
-        ("收入明细及毛利率分析表", (("产品/服务类别", 26, TEXT), ("本期收入", 16, MONEY),
+        ("收入明细及毛利率分析表", (("收入类别及科目路径", 42, TEXT), ("本期收入", 16, MONEY),
                                     ("本期成本", 16, MONEY), ("毛利率", 12, TEXT),
                                     ("上期收入", 16, MONEY), ("上期毛利率", 12, TEXT),
                                     ("变动分析", 34, TEXT)),
-         "按类别列示收入、成本与毛利率，与上期及同行业对比，异常波动须说明原因。", 14, None),
+         "按末级科目列示独立发生额。缺少收入与成本的对应关系时，成本和毛利率留待核实。", 14, None),
         ("收入截止性测试表", (("日期", 13, DATE), ("凭证号", 14, TEXT), ("客户", 24, TEXT),
                               ("金额", 16, MONEY), ("发货/验收日期", 14, DATE),
                               ("收入确认期间", 14, TEXT), ("是否跨期", 12, TEXT)),
@@ -275,6 +275,26 @@ def asset_component_rows(roots, rows, report_total=None):
     return output
 
 
+def party_label(row):
+    """Excel 组合核算保留客商编码，项目、部门及多个客商维度均不代填单位。"""
+    if row.type_code != "excel":
+        return row.name.strip() if any(t in row.type_name for t in ("客户", "供应商", "客商", "往来单位")) else ""
+    matches = []
+    for label in row.name.split(" / "):
+        match = re.fullmatch(r"\s*(?:客户|供应商|客商|往来单位|往来客商|客户档案|供应商档案)\s*[:：]\s*(.+)", label)
+        if match:
+            matches.append(match[1].strip())
+    return matches[0] if len(matches) == 1 else ""
+
+
+PL_AUXILIARY = (
+    "损益辅助明细", (("科目编码", 18, TEXT), ("科目路径", 42, TEXT), ("客商", 30, TEXT),
+                   ("原始核算项目", 44, TEXT), ("维度", 16, TEXT), ("项目编码或来源行", 20, TEXT),
+                   ("借方发生额", 18, MONEY), ("贷方发生额", 18, MONEY)),
+    "借贷发生额可能含结转，仅用于核对核算项目，不能直接作为客户收入或费用。客商未明确时留空。"
+    "企业 Excel 的来源行为余额表行号，鼎信诺列示核算项目编码。", 0, None)
+
+
 def prefill(name, state, accounts=()):
     """能由科目余额表直接推出的行，先填好；其余留空给现场。"""
     if name == "银行函证信息汇总表":
@@ -285,13 +305,23 @@ def prefill(name, state, accounts=()):
                 for index, item in enumerate(state.get("bank_accounts") or [], 1)]
     if name == "资产明细及折旧摊销表":
         return asset_component_rows(state.get("primary_accounts", ()), state.get("rows", ()), state.get("report_total"))
+    if name == PL_AUXILIARY[0]:
+        paths = {row.code: row.path or row.name for row in state["rows"]}
+        return [(item.account_code, paths[item.account_code], party_label(item), item.name,
+                 item.type_name, item.code, item.debit, item.credit)
+                for item in sorted(state["auxiliary"], key=lambda a: (a.account_code, a.name, a.code))]
+    if name == "收入明细及毛利率分析表" and state.get("is_pl"):
+        def signed(row, amount):
+            return -amount if amount is not None and row.direction != "贷" else amount
+        return [(f"{row.code} {row.path or row.name}", signed(row, row.period_amount), None, None,
+                 signed(row, row.previous_period_amount), None, None) for row in accounts]
     if name in {"账龄分析表", "函证信息汇总表", "往来账龄分析表", "存货盘点表"}:
         sources = state.get("auxiliary", ()) if name != "存货盘点表" else accounts
         ordered = sorted(sources, key=lambda row: -abs(getattr(row, "ending", 0) or 0))
-        if name == "函证信息汇总表":
-            ordered = ordered[:10]
         rows = []
-        for index, row in enumerate(ordered, 1):
+        for row in ordered:
+            if name != "存货盘点表" and not party_label(row):
+                continue
             balance = money(getattr(row, "ending", None))
             if balance is not None and getattr(row, "direction", "") != state.get("presentation_direction", "借"):
                 balance = -balance
@@ -299,7 +329,7 @@ def prefill(name, state, accounts=()):
                 rows.append((getattr(row, "name", ""), balance,
                              None, None, None, None, None, None))
             elif name == "函证信息汇总表":
-                rows.append((index, getattr(row, "name", ""), None if state.get("is_pl") else balance,
+                rows.append((len(rows) + 1, getattr(row, "name", ""), None if state.get("is_pl") else balance,
                              None if state.get("is_pl") else balance, None, None, None))
             elif name == "往来账龄分析表":
                 rows.append((getattr(row, "name", ""), balance,

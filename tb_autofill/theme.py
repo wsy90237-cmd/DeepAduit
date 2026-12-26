@@ -48,14 +48,6 @@ FAMILY = {"body": _BODY[0], "display": _DISPLAY[0], "latin": _LATIN[0], "mono": 
 _REDUCED = None
 
 
-def _pick(root, candidates):
-    try:
-        available = set(tkfont.families(root))
-    except tk.TclError:
-        return candidates[0]
-    return next((name for name in candidates if name in available), candidates[0])
-
-
 def guard_window_timers(window):
     """Cancel this window's Tk timers before Tkinter deletes their Python commands."""
     if getattr(window, "_attesta_timer_guard", False):
@@ -67,7 +59,7 @@ def guard_window_timers(window):
         commands = set(window._tclCommands or ())
         for job in window.tk.splitlist(window.tk.call("after", "info")):
             script, _kind = window.tk.splitlist(window.tk.call("after", "info", job))
-            if script in commands:
+            if str(script) in commands:
                 # destroy() will release the registered command itself.
                 window.tk.call("after", "cancel", job)
 
@@ -78,10 +70,12 @@ def guard_window_timers(window):
 def install(root):
     """解析本机字体并安装 ttk 样式；重复调用只更新一次。"""
     guard_window_timers(root)
-    FAMILY["body"] = _pick(root, _BODY)
-    FAMILY["display"] = _pick(root, _DISPLAY)
-    FAMILY["latin"] = _pick(root, _LATIN)
-    FAMILY["mono"] = _pick(root, _MONO)
+    try:
+        available = set(tkfont.families(root))
+    except tk.TclError:
+        available = set()
+    for key, candidates in (("body", _BODY), ("display", _DISPLAY), ("latin", _LATIN), ("mono", _MONO)):
+        FAMILY[key] = next((name for name in candidates if name in available), candidates[0])
     root.configure(bg=PAPER)
     # 下拉列表与 Listbox 由 Tk 自己创建，样式只能走 option 数据库；
     # 不设的话弹出层仍是系统灰底黑字，与纸面脱节。

@@ -276,7 +276,19 @@ def _build_papers(app):
     status.grid(row=1, column=0, sticky="ew", padx=32, pady=(8, 0))
     theme.wrap_to_parent(status, padding=64)
     app.review_note = status
+    app.intake_status = tk.StringVar(master=app, value="")
+    intake = app.intake_note = ttk.Label(page, textvariable=app.intake_status, wraplength=820)
+    intake.grid(row=4, column=0, sticky="nw", padx=32, pady=(8, 0))
+    theme.wrap_to_parent(intake, padding=64)
+    for var, widget in ((app.intake_status, intake), (app.review_status, status)):
+        widget.grid_remove()
+        var.trace_add("write", lambda *_, var=var, widget=widget: widget.grid() if var.get() else widget.grid_remove())
+    app.account_reports = {}
 
+
+def _build_account_tables(app):
+    """保留常驻的来源状态与菜单，首次导入或进入账套页时再创建两张明细表。"""
+    page = app.pages["papers"]
     accounts = theme.RoundCard(page, pad=0)
     accounts.grid(row=2, column=0, sticky="nsew", padx=32, pady=(10, 0))
     head = tk.Frame(accounts.body, bg=theme.SURFACE)
@@ -355,15 +367,6 @@ def _build_papers(app):
     app._journal_loading = False
     app._journal_pending = None
     app._journal_job = None
-
-    app.intake_status = tk.StringVar(master=app, value="")
-    intake = app.intake_note = ttk.Label(page, textvariable=app.intake_status, wraplength=820)
-    intake.grid(row=4, column=0, sticky="nw", padx=32, pady=(8, 0))
-    theme.wrap_to_parent(intake, padding=64)
-    for var, widget in ((app.intake_status, intake), (app.review_status, status)):
-        widget.grid_remove()
-        var.trace_add("write", lambda *_, var=var, widget=widget: widget.grid() if var.get() else widget.grid_remove())
-
 
 def _start_paper_chat(app):
     from . import agent_ui
@@ -456,18 +459,18 @@ def _filter_accounts(app):
 
 
 def _refresh_accounts(app):
-    tree = getattr(app, "accounts_tree", None)
-    if tree is None:
-        return
     source = getattr(app, "rows", None)
-    rows = list(source or ())
-    signature = (getattr(app, "_context_revision", 0), id(source), len(rows),
+    if not hasattr(app, "accounts_tree"):
+        if not hasattr(app, "account_reports") or not source and getattr(app, "active_page", "") != "papers":
+            return
+        _build_account_tables(app)
+    signature = (getattr(app, "_context_revision", 0), id(source), len(source or ()),
                  getattr(app, "loaded_subject", None))
     if getattr(app, "_accounts_signature", None) == signature:
         return
     same_ledger = getattr(app, "_accounts_signature", None) and app._accounts_signature[1:] == signature[1:]
     app._accounts_signature = signature
-    app._account_rows = rows
+    app._account_rows = rows = list(source or ())
     if hasattr(app, "journal_card"):
         subject = app.loaded_subject
         has_journal = bool(rows) and not (isinstance(subject, excel_source.ExcelSubject) and not subject.source_path)
@@ -774,8 +777,6 @@ def navigate(app, key):
     for name, button in app.nav_buttons.items():
         button.set_active(name == key)
     refresh_context(app)
-    if key == "papers":
-        _refresh_accounts(app)
     if key == "agent":
         app.agent_input.focus_set()
 

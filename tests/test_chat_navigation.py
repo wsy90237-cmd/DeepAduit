@@ -25,7 +25,8 @@ class ChatNavigationTests(unittest.TestCase):
         app.update()
         self.app = app
 
-    def test_activity_shows_actual_step_before_reply_and_stops(self):
+    @patch.object(agent_ui.theme, "motion_enabled", return_value=True)
+    def test_activity_shows_actual_step_before_reply_and_stops(self, _motion):
         app = self.app
         agent_ui._append_message(app, "me", "核对账套")
         agent_ui._on_event(app, AgentEvent(1, "", "thinking", "思考中"))
@@ -38,6 +39,13 @@ class ChatNavigationTests(unittest.TestCase):
         agent_ui._on_event(app, AgentEvent(2, "", "progress", "正在编制 3/9 · 货币资金"))
         self.assertEqual(app.agent_spin_timer, timer)
         self.assertEqual(app.agent_live.cget("text"), "正在编制 3/9 · 货币资金")
+        app.update_idletasks()
+        track, fill = app.agent_progress_track, app.agent_progress_fill
+        self.assertTrue(track.winfo_ismapped())
+        self.assertAlmostEqual(fill.winfo_width(), track.winfo_width() / 3, delta=1)
+        agent_ui._live_status(app, "正在回读底稿")
+        app.update_idletasks()
+        self.assertFalse(track.winfo_ismapped())
         app.agent_spin_started -= 2
         app.after(100, app.quit)
         app.mainloop()
@@ -47,6 +55,57 @@ class ChatNavigationTests(unittest.TestCase):
         app.update()
         self.assertIsNone(app.agent_spin_timer)
         self.assertFalse(app.agent_spinner.winfo_ismapped())
+
+    @patch.object(agent_ui.theme, "motion_enabled", return_value=False)
+    def test_reduced_motion_preserves_step_count_and_uptime(self, _motion):
+        app = self.app
+        initial = app.agent_spinner.itemcget("arc", "start")
+        agent_ui._live_status(app, "正在生成询证函 2/6")
+        app.update()
+        self.assertEqual(app.agent_spinner.itemcget("arc", "start"), initial)
+        self.assertEqual(app.agent_elapsed.cget("text"), "0:00")
+        self.assertTrue(app.agent_progress_track.winfo_ismapped())
+        agent_ui._live_status(app)
+
+    def test_compact_layout_preserves_quick_actions_and_rewraps_messages(self):
+        app = self.app
+        agent_ui._refresh_shortcuts(app)
+        app.update()
+        actions = app.agent_shortcuts.winfo_children()
+        actions[-1].invoke()
+        self.assertIn("试跑全套底稿", app.agent_input.get("1.0", "end"))
+        app.geometry("460x610")
+        app.update()
+        self.assertTrue(all(b.winfo_ismapped() for b in actions))
+        self.assertLessEqual(app.agent_shortcuts.winfo_width(), app.agent_shortcuts.master.winfo_width())
+        agent_ui._append_message(app, "me", "核查这些科目的明细和发生额，" * 6)
+        app.update()
+        holder = app.agent_bubbles[0][1]
+        narrow = holder.message.cget("text").count("\n")
+        app.geometry("940x650")
+        app.update()
+        self.assertLess(holder.message.cget("text").count("\n"), narrow)
+
+    def test_confirmation_suggestion_requires_send(self):
+        app = self.app
+        app.loaded_subject, app.rows = object(), [object()]
+        agent_ui._refresh_shortcuts(app)
+        app.agent_shortcuts.winfo_children()[-2].invoke()
+        self.assertIn("银行询证函和往来询证函", app.agent_input.get("1.0", "end"))
+        self.assertFalse(app.agent_chat.get("1.0", "end-1c"))
+
+    def test_financial_reply_preserves_grouped_amount_with_unit(self):
+        app = self.app
+        agent_ui._append_message(app, "agent", "二、资产结构\n- 其他应收款变动 81,759,783.28 元，需进一步核对。")
+        app.update()
+        chat = app.agent_chat
+        self.assertTrue(chat.tag_ranges("agent_heading"))
+        self.assertIn("81,759,783.28\u202f元， 需进一步核对", chat.get("1.0", "end"))
+        self.assertTrue(app.agent_input_hint.winfo_ismapped())
+        app.agent_input.insert("1.0", "检查\n大额分录\n并列出依据")
+        app.update()
+        self.assertFalse(app.agent_input_hint.winfo_ismapped())
+        self.assertEqual(int(app.agent_input.cget("height")), 3)
 
     def test_shortcuts_track_ledger_and_scan_without_sending(self):
         app = self.app

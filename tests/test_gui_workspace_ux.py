@@ -63,6 +63,15 @@ class WorkspaceUxTests(unittest.TestCase):
         self.addCleanup(_dispose, self.app)
         self.app.withdraw()
 
+    def test_account_tables_are_deferred_and_reused(self):
+        app = self.app
+        self.assertFalse(hasattr(app, "accounts_tree"))
+        gui.workspace.navigate(app, "papers")
+        tree = app.accounts_tree
+        gui.workspace.navigate(app, "agent")
+        gui.workspace.navigate(app, "papers")
+        self.assertIs(app.accounts_tree, tree)
+
     def test_review_search_limits_bulk_actions_and_warns_about_hidden_writes(self):
         app = self.app
         row = LedgerRow("1002", "银行存款")

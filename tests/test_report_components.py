@@ -145,6 +145,36 @@ class CustomerDimensionTests(BuildCase):
         self.assertEqual(book["账龄分析表"]["A8"].value, "合成贸易")
         self.assertEqual(book["账龄分析表"]["A9"].value, "合成贸易")
 
+    def test_terminal_rows_and_customer_combinations_do_not_overlap(self):
+        root, middle = self.accounts()
+        leaf = replace(middle, code="11220101", level=3, name="业务甲", path=middle.path + "/业务甲")
+        sibling = replace(middle, code="112202", name="其他", path="应收账款/其他")
+        customer = replace(self.party("16", "客户:甲 / 部门:合成", "100"),
+                           type_code="excel", type_name="核算项目", account_code=leaf.code)
+        project = replace(customer, code="17", name="项目:甲 / 部门:合成", account_code=sibling.code)
+        data = PaperData((root, middle, leaf, sibling), (root.code,), (customer, project))
+        book = self.build(data.rows, paper_data=data)
+        self.assertIn("业务甲", book["1-070 明细表"]["C8"].value)
+        self.assertEqual(book["1-070 明细表"]["D9"].value, project.name)
+        self.assertEqual(book["函证信息汇总表"]["B8"].value, customer.name)
+        self.assertIsNone(book["函证信息汇总表"]["B9"].value)
+        self.assertEqual(paper_sheets.party_label(customer), "甲")
+        self.assertFalse(paper_sheets.party_label(replace(customer, name="客户:甲 / 供应商:乙")))
+
+    def test_without_auxiliary_deepest_account_is_visible_and_checked(self):
+        root, middle = self.accounts()
+        leaf = replace(middle, code="11220101", level=3, name="末级", path=middle.path + "/末级",
+                       ending=Decimal(90))
+        rows = [root, middle, leaf]
+        self.assertEqual(dxn_paper.consistency([root], rows), (False, Decimal(10)))
+        self.assertEqual(self.build(rows)["1-070 明细表"]["D8"].value, leaf.name)
+
+    def test_confirmation_does_not_drop_small_parties(self):
+        lines = [self.party(str(i), f"客商{i}", str(i)) for i in range(15)]
+        result = paper_sheets.prefill("函证信息汇总表", {"auxiliary": lines})
+        self.assertEqual(len(result), 15)
+        self.assertEqual(result[-1][1], "客商0")
+
     def test_parent_and_child_are_not_summed_twice(self):
         data = self.data([self.party("C01", "合成贸易", "30"),
                           self.party("C02", "合成建设", "20")])
@@ -201,6 +231,24 @@ class ProfitLossOccurrenceTests(BuildCase):
                          [1, 2, 3, 4, 5, 6] + [None] * 6)
         self.assertEqual(book["4-010 明细表"]["R8"].value, 7.2)
         self.assertEqual(book["4-010 明细表"]["V8"].value, 6)
+
+    def test_revenue_and_customer_turnover_are_separate(self):
+        root = self.source(period_amount=Decimal("70"))
+        leaf = replace(root, code="600101", level=2, path=root.path + "/服务费", name="服务费")
+        customer = AuxiliaryBalanceRow(leaf.code, leaf.name, "KH", "客户", "A", "合成公司", "贷",
+                                       Decimal(0), Decimal(0), Decimal(500), Decimal(500),
+                                       "synthetic", "1", 2026, 6)
+        data = PaperData((root, leaf), (root.code,), (customer,))
+        book = self.build(data.rows, paper_data=data)
+        analysis = book["收入明细及毛利率分析表"]
+        self.assertIn("服务费", analysis["A8"].value)
+        self.assertEqual(analysis["B8"].value, 70)
+        self.assertIsNone(analysis["B9"].value)
+        self.assertIsNone(analysis["C8"].value)
+        auxiliary = book["损益辅助明细"]
+        self.assertEqual(auxiliary["C8"].value, "合成公司")
+        self.assertEqual(auxiliary["H8"].value, 500)
+        self.assertEqual(book["4-010 明细表"]["R8"].value, 70)
 
     def test_missing_current_occurrence_with_prior_present_stays_blank(self):
         source = self.source(previous_period_amount=Decimal(6))

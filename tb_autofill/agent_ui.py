@@ -69,7 +69,6 @@ def build(app):
     controls.grid(row=0, column=0, sticky="ew", padx=18, pady=(12, 8))
     theme.Action(controls, "", app.toggle_sidebar, icon="panel", quiet=True).pack(side="left")
     app.chat_title = _label(controls, "", size=10, bg=BG)
-    app.chat_title.pack(side="left", padx=8)
     app.ledger_pending = None
     app.local_question = False
     app.agent_resume_btn = ttk.Button(controls, text="继续待办任务", style="Quiet.TButton",
@@ -77,6 +76,7 @@ def build(app):
     details_btn = ttk.Button(controls, text="任务与文件", style="Quiet.TButton")
     details_btn.pack(side="right")
     theme.Action(controls, "新对话", lambda: _clear(app), icon="plus", quiet=True).pack(side="right")
+    app.chat_title.pack(side="left", padx=8)
 
     # ---- 对话 ----
     chat = tk.Frame(main, bg=BG)
@@ -112,7 +112,7 @@ def build(app):
                                      lmargin1=reply, lmargin2=reply,
                                      spacing2=theme.px(app, 4), spacing3=theme.px(app, 6))
     app.agent_chat.tag_configure("agent_heading", font=theme.font(13, weight="bold"),
-                                 spacing1=theme.px(app, 10))
+                                 spacing1=theme.px(app, 12), spacing3=theme.px(app, 4))
     app.agent_chat.tag_configure("agent_list", lmargin1=reply + theme.px(app, 6),
                                  lmargin2=reply + theme.px(app, 22))
     app.agent_chat.tag_configure("agent_bold", font=theme.font(12, weight="bold"))
@@ -125,7 +125,16 @@ def build(app):
     app.agent_avatar_photo = _avatar_photo(app)
     app.agent_avatar_canvas = None
     app.agent_turn_avatar = None
-    scroll = ttk.Scrollbar(chat, orient="vertical", command=app.agent_chat.yview)
+    def read_history(_event=None):
+        app.follow_trial = False
+
+    def scroll_chat(*args):
+        read_history()
+        app.agent_chat.yview(*args)
+
+    for event in ("<MouseWheel>", "<Button-1>", "<Prior>", "<Home>"):
+        app.agent_chat.bind(event, read_history, add="+")
+    scroll = ttk.Scrollbar(chat, orient="vertical", command=scroll_chat)
     scroll.grid(row=0, column=1, sticky="ns")
     latest = ttk.Button(chat, text="回到最新 ↓", style="Quiet.TButton",
                         command=lambda: app.agent_chat.see("end"))
@@ -133,7 +142,7 @@ def build(app):
     def sync_scroll(first, last):
         scroll.set(first, last)
         if float(last) < 1:
-            latest.place(relx=0.5, rely=1, anchor="s", y=-6)
+            latest.place(in_=app.agent_chat, relx=1, rely=1, anchor="se", x=-6, y=-6)
         else:
             latest.place_forget()
         if float(first) == 0 and float(last) == 1:
@@ -145,12 +154,14 @@ def build(app):
 
     app.agent_welcome = tk.Frame(app.agent_chat, bg=BG)
     app.agent_greeting = tk.Label(app.agent_welcome, text="今天先看哪套账？", fg=TX, bg=BG,
-                                  font=theme.font(26, family="display"))
+                                  image=app.agent_avatar_photo or "", compound="left", padx=theme.px(app, 10),
+                                  font=theme.font(24, family="display"))
     app.agent_greeting.pack()
-    app.agent_intro = _label(app.agent_welcome, "拖入科目余额表，或直接说「账套在鼎信诺里面」。",
-                             bg=BG, size=11)
+    app.agent_intro = _label(app.agent_welcome, "拖入科目余额表和序时簿，或选择鼎信诺账套。", bg=BG, size=10)
+    app.agent_intro.configure(justify="center")
     app.agent_intro.pack(pady=(12, 6))
     app.agent_shortcuts = tk.Frame(chat, bg=BG)
+    chat.bind("<Configure>", lambda event: _fit_shortcuts(app, event.width), add="+")
     from . import ledger_chat
     app.ledger_actions = None
     _show_welcome(app)
@@ -169,8 +180,11 @@ def build(app):
     app.agent_spinner = spinner
     app.agent_live = _label(activity, "", fg=TX, size=10, bg=BG)
     app.agent_live.grid(row=0, column=1, sticky="ew", padx=theme.px(app, 7))
+    theme.wrap_to_parent(app.agent_live, padding=theme.px(app, 104))
     app.agent_elapsed = _label(activity, "", bg=BG)
     app.agent_elapsed.grid(row=0, column=2)
+    app.agent_progress_track = tk.Frame(activity, height=theme.px(app, 3), bg=theme.PAPER_DEEP)
+    app.agent_progress_fill = tk.Frame(app.agent_progress_track, bg=ACC)
     app.agent_spin_timer = None
 
     # 确认与提问直接显示在对话页里，不再依赖弹窗：弹窗在部分 Windows 环境下看不到。
@@ -189,6 +203,8 @@ def build(app):
     editor.grid(sticky="ew", padx=theme.px(app, 12), pady=theme.px(app, 10))
     editor.columnconfigure(0, weight=1)
     app.agent_input = tk.Text(editor, height=2, width=1, wrap="char", relief="flat", borderwidth=0,
+                              selectbackground=theme.ACCENT_SOFT, selectforeground=TX,
+                              spacing1=theme.px(app, 2), spacing3=theme.px(app, 2),
                               bg=CARD, fg=TX, font=theme.font(12), padx=4, pady=3,
                               highlightthickness=0, insertbackground=TX)
     app.agent_input.grid(row=0, column=0, sticky="ew")
@@ -214,7 +230,7 @@ def build(app):
         if app.agent_input.get("1.0", "end-1c"):
             app.agent_input_hint.place_forget()
         else:
-            app.agent_input_hint.place(x=8, y=4)
+            app.agent_input_hint.place(in_=app.agent_input, x=8, y=theme.px(app, 4))
         _refresh_send_preview(app, app.loaded_subject)
 
     app.agent_input.bind("<<Modified>>", sync_input, add="+")
@@ -233,6 +249,8 @@ def build(app):
                            theme.px(app, 20), fill=CARD, outline=outline, tags="outline")
 
     composer.bind("<Configure>", draw_composer, add="+")
+    for surface in (composer, editor):
+        surface.bind("<Button-1>", lambda _event: app.agent_input.focus_set())
     app.agent_input.bind("<FocusIn>", draw_composer, add="+")
     app.agent_input.bind("<FocusOut>", draw_composer, add="+")
     buttons = tk.Frame(editor, bg=CARD)
@@ -253,7 +271,15 @@ def build(app):
     app.agent_start_btn = theme.Action(buttons, "", lambda: _send(app), icon="send", primary=True)
     app.agent_start_btn.pack(side="right")
     app.agent_stop_btn = ttk.Button(buttons, text="停止", style="CardQuiet.TButton", command=lambda: stop(app), state="disabled")
-    _label(buttons, "Shift + Enter 换行").pack(side="left", padx=8)
+    key_hint = _label(buttons, "Shift + Enter 换行")
+
+    def fit_hint(event):
+        if event.width >= theme.px(app, 510):
+            key_hint.pack(side="right", padx=theme.px(app, 12))
+        else:
+            key_hint.pack_forget()
+
+    buttons.bind("<Configure>", fit_hint)
 
     # ---- 右侧：本次运行 ----
     side_area = layout.scroll_host(main, bg=BG)
@@ -274,7 +300,7 @@ def build(app):
         elif toggle:
             details_open = not details_open
         limit = theme.px(app, 1080 if details_open and not compact else 700)
-        gutter = max(theme.px(app, 24), (page.winfo_width() - limit) // 2)
+        gutter = max(theme.px(app, 14 if compact else 24), (page.winfo_width() - limit) // 2)
         main.grid_configure(padx=gutter)
         if getattr(app, "agent_has_pending", False):
             app.agent_resume_btn.pack(side="left")
@@ -640,7 +666,7 @@ def _spin_avatar(app, canvas, dot, angle):
 
 
 def _start_avatar(app, canvas):
-    if canvas is None or not getattr(app, "agent_running", False):
+    if canvas is None or not getattr(app, "agent_running", False) or not theme.motion_enabled():
         return
     dot = canvas.create_oval(0, 0, 0, 0, fill=ACC, outline="")
     app.agent_avatar_canvas = canvas
@@ -685,12 +711,18 @@ def _insert_prose(app, text, tag):
         return
     text = re.sub(r"\n(?:[^\S\n]*\n)+", "\n\n", text)
     for line in text.splitlines():
+        # Tk 按空格断行。让大额数字和单位同排，在中文分句处留出可断点。
+        if re.search(r"\d,\d{3}", line):
+            line = re.sub(r"(?<=\d) +(?=(?:亿|万)?元)", "\u202f", line)
+            line = re.sub(r"(?<=[，；。])(?=[一-鿿])", " ", line)
         style = "agent"
         heading = re.match(r"^#{1,6}\s+(.+)$", line)
         if heading:
             style, line = "agent_heading", heading[1]
         elif re.fullmatch(r"\*\*[^*]{1,32}\*\*", line):
             style, line = "agent_heading", line[2:-2]
+        elif re.fullmatch(r"[一二三四五六七八九十]+、[^。？！；]{1,28}", line):
+            style = "agent_heading"
         elif re.match(r"^\s*(?:[-*+•]\s+|\d+[.)、]\s+)", line):
             style = "agent_list"
             line = re.sub(r"^\s*[-*+]\s+", "•  ", line.lstrip())
@@ -705,6 +737,11 @@ def _insert_prose(app, text, tag):
 
 
 def _align_bubble(app, spacer, holder):
+    chat_width = app.agent_chat.winfo_width()
+    limit = min(theme.px(app, 460), int(chat_width * 0.70)) - 2 * theme.px(app, 14) - 2
+    if limit > 0 and holder.line_limit != limit:
+        holder.line_limit = limit
+        holder.message.configure(text=_bubble_lines(app, holder.original, limit))
     width = app.agent_chat.winfo_width() - holder.winfo_reqwidth() - theme.px(app, 40)
     spacer.configure(width=max(1, width))
 
@@ -718,14 +755,13 @@ def _append_message(app, role, text):
     app.agent_chat.configure(state="normal")
     if role == "me":
         app.agent_turn_avatar = None
-        width = max(app.agent_chat.winfo_width(), theme.px(app, 520))
         pad = theme.px(app, 14)
-        body = _bubble_lines(app, text, min(theme.px(app, 460), int(width * 0.62)) - pad * 2 - 2)
         holder = tk.Frame(app.agent_chat, bg=BG)
         card = tk.Canvas(holder, bg=BG, bd=0, highlightthickness=0)
         card.pack(side="right")
-        tk.Label(card, text=body, bg=theme.PAPER_DEEP, fg=TX, font=theme.font(11), justify="left",
-                 bd=0).pack(padx=pad, pady=theme.px(app, 8))
+        holder.original, holder.line_limit = text, None
+        holder.message = tk.Label(card, bg=theme.PAPER_DEEP, fg=TX, font=theme.font(11), justify="left", bd=0)
+        holder.message.pack(padx=pad, pady=theme.px(app, 8))
 
         def draw_bubble(event):
             card.delete("bubble")
@@ -739,6 +775,7 @@ def _append_message(app, role, text):
         app.agent_chat.window_create("end", window=holder, pady=theme.px(app, 4))
         app.agent_chat.insert("end", "\n", "gap")
         app.agent_bubbles.append((spacer, holder))
+        _align_bubble(app, spacer, holder)
         holder.bind("<Configure>", lambda _event: _align_bubble(app, spacer, holder))
     else:
         if role == "agent" and getattr(app, "agent_turn_avatar", None) is None:
@@ -751,23 +788,38 @@ def _append_message(app, role, text):
     app.agent_chat.configure(state="disabled")
     if follow:
         app.agent_chat.see("end")
+        app.after_idle(lambda: app.agent_chat.yview_moveto(1))
 
 
 def _show_delivery(app, count, *, folder=None):
     if not count:
         return
     chat = app.agent_chat
-    follow = chat.yview()[1] == 1
+    follow = chat.yview()[1] == 1 or (folder and getattr(app, "follow_trial", False))
+
+    def open_result(path):
+        try:
+            os.startfile(str(path))
+        except OSError as exc:
+            messagebox.showerror("无法打开", str(exc), parent=app)
+
     button = ttk.Button(chat, text=f"查看 {count} 个文件", style="Quiet.TButton",
-                        command=lambda: os.startfile(str(folder)) if folder else app.agent_arrange(show_details=True))
+                        command=lambda: open_result(folder) if folder else app.agent_arrange(show_details=True))
     chat.configure(state="normal")
     start = chat.index("end-1c")
     chat.window_create(start, window=button)
+    if folder:
+        for name, title in (("生成清单.xlsx", "复核函证和重分类"), ("交付说明.txt", "查看抽查依据"), ("账面TB.xlsx", "打开 TB")):
+            path = folder / name
+            if path.is_file():
+                link = ttk.Button(chat, text=title, style="Quiet.TButton", command=lambda p=path: open_result(p))
+                chat.window_create("end", window=link, padx=4)
     chat.insert("end", "\n")
     chat.tag_add("delivery", start, "end-1c")
     chat.configure(state="disabled")
     if follow:
         chat.see("end")
+        app.after_idle(lambda: chat.yview_moveto(1))
 
 
 def _remove_actions(app):
@@ -792,6 +844,7 @@ def ledger_actions(app):
     chat.configure(state="disabled")
     if follow:
         chat.see("end")
+        app.after_idle(lambda: chat.yview_moveto(1))
 
 
 def _ledger_buttons(app, bar):
@@ -809,6 +862,19 @@ def _ledger_buttons(app, bar):
                      icon="notes").pack(side="left", padx=4)
 
 
+def _fit_shortcuts(app, width):
+    bar = app.agent_shortcuts
+    buttons = bar.winfo_children()
+    if not buttons or width <= 1:
+        return
+    columns = len(buttons) if sum(b.winfo_reqwidth() + 10 for b in buttons) <= width else 2
+    if getattr(bar, "columns", None) == columns:
+        return
+    bar.columns = columns
+    for i, button in enumerate(buttons):
+        button.grid(row=i // columns, column=i % columns, padx=4, pady=3)
+
+
 def _refresh_shortcuts(app):
     from . import ledger_chat
     loaded = bool(app.loaded_subject and app.rows)
@@ -820,23 +886,36 @@ def _refresh_shortcuts(app):
         button.destroy()
     if loaded:
         _ledger_buttons(app, bar)
+        theme.Action(bar, "询证函", lambda: suggest(app, "生成银行询证函和往来询证函草稿"),
+                     icon="notes").pack(side="left", padx=4)
         theme.Action(bar, "查余额示例", lambda: suggest(app, "银行存款期末余额是多少？"),
                      icon="notes").pack(side="left", padx=4)
     else:
-        theme.Action(bar, "添加账套文件", lambda: ledger_chat.browse(app),
+        theme.Action(bar, "添加文件", lambda: ledger_chat.browse(app),
                      icon="papers").pack(side="left", padx=5)
-        theme.Action(bar, "读取桌面余额表", lambda: ledger_chat.discover(app, "读取桌面余额表"),
+        theme.Action(bar, "桌面余额表", lambda: ledger_chat.discover(app, "读取桌面余额表"),
                      icon="notes").pack(side="left", padx=5)
-        theme.Action(bar, "查找鼎信诺", lambda: ledger_chat.discover(app),
+        theme.Action(bar, "鼎信诺", lambda: ledger_chat.discover(app),
                      icon="folder").pack(side="left", padx=5)
+        theme.Action(bar, "试跑底稿", lambda: suggest(app, "读取桌面上的余额表和序时簿，试跑全套底稿"),
+                     icon="notes").pack(side="left", padx=5)
     app.agent_shortcut_state = state
+    for button in bar.pack_slaves():
+        button.pack_forget()
+    bar.columns = None
+    _fit_shortcuts(app, bar.master.winfo_width())
 
 
 def _spin_activity(app):
     elapsed = time.monotonic() - app.agent_spin_started
-    app.agent_spinner.itemconfigure("arc", start=90 - int(elapsed * 320) % 360)
-    app.agent_elapsed.configure(text=f"{int(elapsed) // 60}:{int(elapsed) % 60:02d}")
-    app.agent_spin_timer = app.after(50, lambda: _spin_activity(app))
+    motion = theme.motion_enabled()
+    if motion:
+        app.agent_spinner.itemconfigure("arc", start=90 - int(elapsed * 320) % 360)
+    seconds = int(elapsed)
+    if seconds != app.agent_elapsed_seconds:
+        app.agent_elapsed.configure(text=f"{seconds // 60}:{seconds % 60:02d}")
+        app.agent_elapsed_seconds = seconds
+    app.agent_spin_timer = app.after(50 if motion else 1000, lambda: _spin_activity(app))
 
 
 def _live_status(app, text=""):
@@ -849,10 +928,20 @@ def _live_status(app, text=""):
             app.agent_spin_timer = None
         label.master.grid_remove()
         return
+    follow = isinstance(getattr(app, 'agent_chat', None), tk.Text) and app.agent_chat.yview()[1] == 1
     label.configure(text=text)
+    match = re.search(r"(?:正在编制|正在生成|正在写入)[^\d\n]{0,20}(\d{1,8})/(\d{1,8})(?![\d/])", text)
+    if match and 0 < int(match[1]) <= int(match[2]):
+        app.agent_progress_track.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(5, 0))
+        app.agent_progress_fill.place(relwidth=int(match[1]) / int(match[2]), relheight=1)
+    else:
+        app.agent_progress_track.grid_remove()
+    if follow:
+        app.after_idle(lambda: app.agent_chat.yview_moveto(1))
     if app.agent_spin_timer is None:
         label.master.grid()
         app.agent_spin_started = time.monotonic()
+        app.agent_elapsed_seconds = None
         _spin_activity(app)
 
 
@@ -1021,11 +1110,15 @@ def _social_reply(text):
     return ""
 
 
+def _local_only(text):
+    return bool(re.search(r"(?:本地|本机)(?:运行|试跑|生成|编制|做|处理|核查)|不外发|离线|不联网", text))
+
+
 def _annual_request(text):
     text = re.sub(r"(?:仅|只)(?:在)?(?:本地|本机)", "本地", text)
     if re.search("不要|不做|不用|不生成|不试跑|别试跑|先别|别做|别生成|别出|(?:不|别)(?:在)?本[地机]|暂缓|取消|停止|仅|只做|怎么|如何|为什么|能否|[?？]", text):
         return False
-    if re.search(r"(?:整套|一套|全套|全部|所有)(?:审计|年度|的|年审)*工作底稿|(?:本地|本机)试跑(?:年度审计|年审)", text):
+    if re.search(r"(?:整套|一套|全套|全部|所有)(?:审计|年度|的|年审)*工作底稿|试跑(?:年度审计|年审)", text):
         return True
     return bool(re.search(r"(?:整套|一套|全套|全部|所有)(?:审计|年度|的)*底稿|账表导入.*底稿生成|从账表.*到底稿|年度审计初稿|年度审计草稿|(?:生成|编制|做出|出具|完成)(?:全年|年度)(?:审计)?底稿|从导入.*到底稿", text))
 
@@ -1034,36 +1127,50 @@ _CHECK_SCOPE = ("按报表索引发送分录总数、12 月及负数条数，返
                 "最多检查 5 项，每项最多 3 条，含复核最多 6 轮。")
 
 
-def _annual_trial(app, source, choices):
+def _annual_trial(app, source, choices, *, client=None, origin="本地建议"):
     """独立试跑不激活账套，不继承已打开项目的模板、签名或模型授权。"""
     from . import audit_job, ledger_chat
     revision = app._context_revision
     label = f"{source.company} · {source.year} 年度"
-    ledger_chat._say(app, f"找到{label}的两张表，共 {len(source.entries)} 条分录。"
-                     "我会在本机按建议口径试算，把有疑问的科目和抵消分录单独列出，不更改当前账套。")
+    only_letters = getattr(app, "letters_only", False) is True
+    app._audit("annual_trial_started", model=bool(client), matching=origin)
+    ledger_chat._say(app, f"两张表的发生额已核对。我会按{origin}的结果试算，在本机检查 {len(source.entries)} 条分录，"
+                     "把需要你判断的地方集中列出。")
+    summary = []
+    app.trial_snapshot = None
+    app.follow_trial = True
 
     def work():
         subject, rows = source.confirm(choices, accept_unmatched=True)
         snapshot = agent_module.ProjectSnapshot(subject, tuple(rows), label, "", "元",
-            ("opening", "ending"), None, (), tuple(audit_index.bundled()))
+            ("opening", "ending"), None, (), tuple(audit_index.bundled()), app_revision=revision,
+            ledger_digest=ledger_digest(rows))
+        if only_letters:
+            return snapshot, None
         folder = agent_tools.fallback_output_dir(snapshot) / datetime.now().strftime("待复核试跑-%Y%m%d-%H%M%S")
-        return audit_job.run(snapshot, folder, provisional=True,
+        result = audit_job.run(snapshot, folder, provisional=True, client=client, highlights=summary,
             current=lambda: app._context_revision == revision,
             progress=lambda message: app._post(lambda: _live_status(app, message)))
+        return snapshot, result
 
     def done(result):
-        dest, count, pending = result
+        app.trial_snapshot, delivery = result
+        if only_letters:
+            return _generate_letters(app, app.annual_letters, app.trial_snapshot)
+        dest, count, pending = delivery
         app._audit("annual_trial", papers=count, gaps=len(pending))
         app.agent_state_var.set("试跑完成 · 待复核")
-        ledger_chat._say(app, f"**{label}** 的账面 TB 已核平，{count} 册底稿草稿已回读。\n\n"
-                         "**请先核对这些事项**\n" + "\n".join(f"- {p}" for p in pending)
-                         + "\n\n抽查依据和原始凭证行见《交付说明》。本次试跑未确认科目归属。")
+        ledger_chat._say(app, f"**{label}**，账面 TB 已核平，已回读 **{count} 册底稿**。\n\n"
+                         + "\n".join(summary) + "\n\n**请你判断**\n" + "\n".join(f"- {p}" for p in pending)
+                         + "\n\n这是试算草稿。当前账套、调整和审定数都没有改动。")
         _show_delivery(app, len(list(dest.iterdir())), folder=dest)
+        if getattr(app, "annual_letters", None):
+            _generate_letters(app, app.annual_letters, app.trial_snapshot)
 
     app._async("正在复核两份原表…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
 
 
-def _annual_job(app, *, authorized=False, approved_client=None):
+def _annual_job(app, *, authorized=False, approved_client=None, letters=None):
     from . import audit_job, excel_source, ledger_chat
     subject = app.loaded_subject
     if app.busy or app.agent_running or app.agent_prompt_active is not None:
@@ -1109,6 +1216,8 @@ def _annual_job(app, *, authorized=False, approved_client=None):
         _append_message(app, "agent", f"已核对账面 TB，生成 **{count} 册底稿草稿**。"
                         "优先核查的凭证行见交付说明。\n" + "\n".join(pending[:5]) + f"\n{dest}")
         _show_delivery(app, len(list(dest.iterdir())))
+        if letters:
+            _generate_letters(app, letters, snapshot)
 
     def approved(reply):
         if reply not in options:
@@ -1127,6 +1236,52 @@ def _annual_job(app, *, authorized=False, approved_client=None):
         ledger_chat._say(app, f"准备生成 {len(projects)} 册底稿和账面 TB，完成后自动回读。\n{folder}")
         return approved(options[0])
     ledger_chat._ask(app, note, options, approved)
+
+
+def _letter_request(text):
+    if re.search(r"不|别|暂缓|取消|停止|怎么|如何|能否|是否|可以吗|什么|[?？]|示例|解释", text):
+        return set()
+    kinds = set()
+    if re.search("询证函|函证|询证信", text) and re.search("生成|编制|制作|做|出具|导出|开具", text):
+        for part in re.split(r"[，,；;。]|并对", text):
+            if not re.search("询证函|函证|询证信", part):
+                continue
+            if "银行" in part:
+                kinds.add("bank")
+            if re.search("往来|客商|客户|供应商|应收|应付", part):
+                kinds.add("trade")
+    if "重分类" in text and re.search("往来|客商|客户|供应商|应收|应付|负数", text):
+        kinds.add("reclass")
+    return kinds
+
+
+def _generate_letters(app, kinds, snapshot=None):
+    from . import confirmations, ledger_chat
+    if snapshot is None:
+        trial = getattr(app, "trial_snapshot", None)
+        if trial and trial.app_revision != app._context_revision:
+            return ledger_chat._error(app, "试跑后项目已变化，请重新核对账套。")
+        if trial and app.loaded_subject:
+            return ledger_chat._ask(app, "要使用哪组数据？", ["刚才的试跑", "当前账套"],
+                lambda reply: _generate_letters(app, kinds, trial if reply == "刚才的试跑" else _snapshot(app))
+                if reply in {"刚才的试跑", "当前账套"} else None)
+        if not trial and not app.loaded_subject:
+            return ledger_chat._say(app, "先导入账套，或说「读取桌面余额表和序时簿，本地试跑全套底稿并生成银行和往来询证函」。")
+        snapshot = trial or _snapshot(app)
+    dest = agent_tools.fallback_output_dir(snapshot) / datetime.now().strftime("函证与重分类-%Y%m%d-%H%M%S-%f")
+    ledger_chat._say(app, f"我会按 **{snapshot.subject_label}** 的明细生成本地草稿，不发函、不改账。")
+    def work():
+        return confirmations.generate(snapshot, dest, kinds,
+            current=lambda: app._context_revision == snapshot.app_revision,
+            progress=lambda message: app._post(lambda: _live_status(app, message)))
+
+    def done(result):
+        folder, count, pending = result
+        app._audit("confirmation_drafts", count=count, pending=len(pending))
+        ledger_chat._say(app, f"**已完成本地核对**。请先查看《生成清单》的来源明细和待核页。\n"
+                         + "\n".join(f"- {p}" for p in pending[:4]))
+        _show_delivery(app, len(list(folder.iterdir())), folder=folder)
+    app._async("正在复核明细与余额…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
 
 
 def _send(app):
@@ -1156,10 +1311,24 @@ def _send(app):
     from . import ledger_chat
     if getattr(app, "ledger_pending", None) and text in {"继续", "继续匹配", "接着来"}:
         return ledger_chat.resume(app)
+    kinds = _letter_request(text)
+    if kinds and not _annual_request(text):
+        clean, paths, outputs = agent_paths.split_paths(text)
+        if paths or "桌面" in clean or outputs:
+            return ledger_chat.start(app, clean + " 余额表", paths, outputs)
+        return _generate_letters(app, kinds)
+    if not kinds and "询证函" in text and re.search("生成|制作|编制", text) and not re.search("不|别|怎么|如何|取消|停止|暂缓|什么|[?？]", text):
+        if "桌面" in text or agent_paths.split_paths(text)[1]:
+            return ledger_chat._say(app, "请说明要从这些账表生成银行询证函、往来询证函，还是两种都生成。")
+        choices = {"银行": {"bank"}, "往来": {"trade"}, "两种都生成": {"bank", "trade"}}
+        return ledger_chat._ask(app, "要生成哪种询证函草稿？", list(choices),
+            lambda reply: _generate_letters(app, choices[reply]) if reply in choices else None)
     if _annual_request(text):
         clean, paths, outputs = agent_paths.split_paths(text)
         if not paths and not outputs and "桌面" not in clean and "鼎信诺" not in clean:
-            return _annual_job(app)
+            if "试跑" in clean:
+                return ledger_chat._say(app, "请在试跑指令里指定桌面，或附上余额表和序时簿的完整路径。")
+            return _annual_job(app, letters=kinds)
         if not paths and not outputs and "桌面" in clean and "鼎信诺" not in clean:
             return ledger_chat.start(app, clean + " 余额表", paths, outputs)
         if paths and not outputs and all(p.suffix.lower() in {".xls", ".xlsx", ".xlsm"} for p in paths):
@@ -1519,6 +1688,8 @@ def _clear(app):
     if app.agent_running or app.busy:
         return
     _dismiss_prompt(app)
+    app.trial_snapshot = None
+    app.follow_trial = False
     app.ledger_pending = None
     _remove_actions(app)
     _live_status(app)
@@ -1563,7 +1734,15 @@ def _refresh_send_preview(app, subject):
     store = getattr(app, "store", None)
     draft = app.agent_input.get("1.0", "end-1c").strip()
     from . import ledger_chat
-    if (getattr(app, "local_question", False)
+    if _letter_request(draft) and not _annual_request(draft):
+        label, description = "本地处理", "仅生成草稿，不发送函件或提交调整。"
+    elif (_annual_request(draft) and not _local_only(draft) and store and store.data.get("ai_enabled")
+            and not getattr(app, "local_question", False)):
+        label = "核对发送范围后运行"
+        description = (f"{store.data.get('base_url') or settings.DEFAULT_BASE_URL} · "
+                       f"{store.data.get('model') or ai.DEFAULT_MODEL}\n"
+                       "确认后发送待核科目编码、通用特征与候选名。" + _CHECK_SCOPE)
+    elif (getattr(app, "local_question", False)
             or getattr(app, "ledger_pending", None) and draft in {"继续", "继续匹配", "接着来"}
             or _annual_request(draft)
             or ledger_chat.report_reply(app, draft)
@@ -1599,7 +1778,7 @@ def refresh(app):
                                  if subject else "")
         app.agent_greeting.configure(text="今天先核对什么？" if subject else "今天先看哪套账？")
         intro = (f"{subject.name} · {subject.year}-{subject.month:02d} · 余额表 {len(app.rows):,} 行"
-                 if subject else "拖入科目余额表，或直接说「账套在鼎信诺里面」。")
+                 if subject else "拖入科目余额表和序时簿，或选择鼎信诺账套。")
         app.agent_intro.configure(text=intro, wraplength=theme.px(app, 430))
     _chat_history_for(app, _conversation_key(app))
     previous = getattr(app, "agent_view_subject", None)

@@ -381,7 +381,8 @@ class PaperUiTests(unittest.TestCase):
         self.assertIn("复核人：合成复核人", header)
         detail = book["1-010 明细表"]
         codes = [row[1].value for row in detail if row[0].value and str(row[0].value).startswith("1:K")]
-        self.assertEqual(codes, ["1001", "1002.01", "1002.02"])
+        self.assertEqual(codes, ["1001", "1002.01.01", "1002.02"])
+        self.assertIn("合成分户", [cell.value for cell in detail["D"]])
         self.assertIn("库存现金监盘表", book.sheetnames)
         self.assertEqual(book["1-010 审定表"]["D9"].value, 999)
         self.assertEqual(book["1-010 审定表"]["D10"].value, 100)

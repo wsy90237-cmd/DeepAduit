@@ -51,11 +51,18 @@ def annual_pair(app, source, template, loaded):
         note += f"另填「{Path(template).name}」副本的空白账面字段。"
     client = None
     local = getattr(app, "annual_local", False) is True
+    trial = getattr(app, "annual_trial", False) is True
+    if trial:
+        note = (f"{source.company} · {source.year} 年度 · {len(source.entries)} 条分录\n{files}\n"
+                "独立试算 TB 和整套底稿，疑点集中列出，不确认科目归属。")
     if not local and app.store and app.store.data.get("ai_enabled"):
         try:
             client = ai.DeepSeekClient.from_store(app.store)
         except (ai.AIError, settings.SettingsError):
             note += "模型连接不可用。"
+    if getattr(app, "annual_deepseek", False) is True and not local and (
+            not client or client.base_url.rstrip("/") not in {"https://api.deepseek.com", "https://api.deepseek.com/v1"}):
+        return ledger_chat._error(app, "请先在设置中连接 DeepSeek 官方接口，或明确选择本地试跑。")
     options = ["本地生成"]
     if client:
         options.insert(0, "智能核查并生成")
@@ -67,10 +74,20 @@ def annual_pair(app, source, template, loaded):
         if reply not in options or revision != app._context_revision:
             return ledger_chat._error(app, "本次未授权或项目已变化，请重新发起。")
         chosen = client if reply == "智能核查并生成" else None
+        if chosen:
+            app._audit("annual_scope_approved", model=chosen.model, accounts=count)
 
         def ready(choices, origin):
             if revision != app._context_revision:
                 return ledger_chat._error(app, "项目已变化，请重新发起。")
+            if not excel_source.valid_fingerprint(source.fingerprints):
+                return ledger_chat._error(app, "账表已变化，请重新读取并核对发送范围。")
+            if trial:
+                app.annual_requested = False
+                missing = [k for k, v in choices.items() if not v[0]]
+                if missing:
+                    return ledger_chat._error(app, "以下科目缺少名称，请核对后再试跑：" + "、".join(missing))
+                return agent_ui._annual_trial(app, source, choices, client=chosen, origin=origin)
 
             def resume(result):
                 loaded(result, authorized=True, client=chosen)
@@ -90,11 +107,8 @@ def annual_pair(app, source, template, loaded):
         ready(excel_suggestions.local_choices(source), "本地建议")
 
     if local and not template:
-        choices = excel_suggestions.local_choices(source)
-        if getattr(app, "annual_trial", False) is True and all(v[0] for v in choices.values()):
-            app.annual_requested = False
-            return agent_ui._annual_trial(app, source, choices)
-        ledger_chat._say(app, note)
+        if not trial:
+            ledger_chat._say(app, note)
         return start("本地生成")
     ledger_chat._ask(app, note, options, start)
 

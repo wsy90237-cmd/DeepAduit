@@ -1,5 +1,6 @@
 """从同一企业账表快照交付账面 TB、底稿和未决事项。"""
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 from pathlib import Path
@@ -60,7 +61,9 @@ def _investigate(source, projects, rows, library, client, *, verify=lambda: None
     for paper in projects:
         accounts = dxn_paper.group_accounts(rows, paper, lambda c, n: audit_index.resolve(c, n, library)[0])
         groups = excel_source.journals(source, [r.code for r in accounts], len(source.entries))
-        items = [line for group in groups.values() for line in group if not sampling.is_profit_closing(line)]
+        # 同一原行可能同时归入父、子科目，统计与抽查只算一次。
+        items = list({line.line: line for group in groups.values() for line in group
+                      if not sampling.is_profit_closing(line)}.values())
         if items:
             grouped[paper.index_no] = items
     facts = [{"index": key, "lines": len(items), "december": sum(i.month == 12 for i in items),
@@ -70,21 +73,33 @@ def _investigate(source, projects, rows, library, client, *, verify=lambda: None
     followup = {"cutoff": "核对原始单据日期与入账期间，补查次年年初记录",
                 "negative": "追溯原凭证，核对冲销依据与审批",
                 "sample": "按分录金额绝对值选取，核对原始单据与入账金额"}
-    results = {}
+    results, seen_lines, vouchers, overlaps = {}, set(), set(), set()
 
     def inspect(index, action):
         lines = grouped[index]
         if action == "cutoff":
-            picked = [item for item, _ in sampling.cutoff(lines, source.year, 12, limit=3)]
+            ranked = [item for item, _ in sampling.cutoff(lines, source.year, 12, limit=len(lines))]
         elif action == "negative":
-            picked = sorted((i for i in lines if i.debit < 0 or i.credit < 0), key=lambda i: -i.amount)[:3]
+            ranked = sorted((i for i in lines if i.debit < 0 or i.credit < 0), key=lambda i: -i.amount)
         else:
-            picked = sorted(lines, key=lambda i: -i.amount)[:3]
+            ranked = sorted((i for i in lines if i.amount), key=lambda i: -i.amount)
+        # 先覆盖不同凭证。另一检查仍可核对同一凭证的其他原行。
+        unique = {}
+        for item in ranked:
+            if item.line not in seen_lines:
+                unique.setdefault((item.month, item.voucher), item)
+        if ranked and not unique:
+            overlaps.add((index, action))
+        keys = sorted(unique, key=vouchers.__contains__)[:3]
+        picked = [unique[key] for key in keys]
+        seen_lines.update(i.line for i in picked)
+        vouchers.update(keys)
         results[index, action] = picked
         return len(picked)
 
     method = "本地规则"
     interrupted = False
+    attempts = responses = 0
     if client and facts and all(re.fullmatch(r"[0-9]+-[0-9]+", key) for key in grouped):
         schema = {"type": "function", "function": {"name": "inspect_entries",
             "description": "选择项目，执行本地凭证检查。可调用多次。",
@@ -94,21 +109,23 @@ def _investigate(source, projects, rows, library, client, *, verify=lambda: None
                 "required": ["index", "check"], "additionalProperties": False}}}
         messages = [
             {"role": "system", "content": "根据全年分录数、十二月条数及负数条数规划优先检查，红字优先查负数，年末集中优先查截止。"
-             "每次收到本机候选条数 hits（每项最多三条）后复核，必要时补查其他组合。累计最多五项，不重复。"
+             "每次收到本机去重后的候选条数 hits（每项最多三条）后复核，零命中时优先补查有分录的其他组合。累计最多五项，不重复。"
              "复核完毕或达到五项时停止调用工具，回复结束。"},
             {"role": "user", "content": json.dumps(facts)}]
         for turn in range(6):
             verify()
             progress(f"正在请模型{'复核候选条数' if results else '选择优先核查项目'} · 第 {turn + 1} 轮")
             try:
+                attempts += 1
                 reply = client.chat_tools(messages.copy(), [schema])
+                responses += 1
             except ai.AIError:
                 interrupted = True
-                method = "模型不可用，改用本地规则"
+                method = "模型复核中断" if results else "模型不可用"
                 break
             calls = reply.get("tool_calls") if isinstance(reply, dict) else None
             if calls == [] and results:
-                method = "模型选项并复核候选条数，本地执行"
+                method = "模型已复核候选条数"
                 break
             accepted, feedback = [], []
             for call in calls[:5] if isinstance(calls, list) else ():
@@ -132,13 +149,12 @@ def _investigate(source, projects, rows, library, client, *, verify=lambda: None
                                  "content": json.dumps({**args, "hits": hits})})
             if not accepted:
                 method = ("模型选项，本地执行，未完成模型复核" if results
-                          else "模型未给出有效选项，改用本地规则")
+                          else "模型未给出有效选项")
                 break
             messages.append({"role": "assistant", "content": "", "tool_calls": accepted})
             messages.extend(feedback)
-    if len(results) < 5 and (not any(results.values()) or interrupted):
-        if results and not interrupted:
-            method = "模型所选检查未命中，已用本地规则补查"
+    model_checks = len(results)
+    if len(results) < 5 and (not seen_lines or interrupted):
         progress("正在本地筛查红字、年末截止及大额分录")
         for metric, action in (("negative", "negative"), ("december", "cutoff"), ("lines", "sample")):
             ranked = sorted(facts, key=lambda f: -f[metric])
@@ -147,16 +163,27 @@ def _investigate(source, projects, rows, library, client, *, verify=lambda: None
                     break
                 if fact[metric] and (fact["index"], action) not in results:
                     inspect(fact["index"], action)
-    notes = [f"优先核查 · {method} · 已剔除明确的损益结转，候选需查原件"]
+    if attempts:
+        method = f"模型响应 {responses}/{attempts} 轮，{method}"
+        if len(results) > model_checks:
+            method += f"，本地规则补查 {len(results) - model_checks} 项"
+    elif client:
+        method = "无可发送的项目，未调用模型，使用本地规则"
+    hits = sum(bool(picked) for picked in results.values())
+    notes = [f"优先核查 · {method} · 已查 {len(results)} 项，命中 {hits} 项，选出 {len(seen_lines)} 条分录，"
+             f"涉及 {len(vouchers)} 张凭证 · 已剔除明确的损益结转，候选需查原件"]
     for (index, action), picked in results.items():
         refs = "、".join(f"第{i.line}行（{i.date} {i.voucher}，{i.code}，"
                         f"{'借' if i.debit else '贷'}方 {i.debit or i.credit:,.2f} 元）" for i in picked)
         detail = f"{refs}。{followup[action]}。" if refs else "已读范围内未命中"
+        if (index, action) in overlaps:
+            detail = f"相关原行已在前项列出。{followup[action]}。"
         notes.append(f"{index} {names[index]} · {actions[action]} · {detail}")
     return notes
 
 
-def run(snapshot, destination, *, progress=lambda text: None, current=lambda: True, provisional=False, client=None):
+def run(snapshot, destination, *, progress=lambda text: None, current=lambda: True, provisional=False, client=None,
+        highlights=None):
     subject, rows = snapshot.subject, snapshot.rows
     if not isinstance(subject, excel_source.ExcelSubject) or not subject.source_path:
         raise ValueError("请同时提供全年科目余额表和凭证序时簿。")
@@ -167,7 +194,8 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
     library = snapshot.paper_library or audit_index.bundled()
     projects, gaps = plan(rows, library)
     if source.unmatched:
-        gaps.append(f"余额表未列示 {len(source.unmatched)} 条抵消分录，未纳入抽样。见账表核对清单。")
+        codes = sorted({item.code for item in source.unmatched})
+        gaps.append(f"余额表未列示 {len(source.unmatched)} 条抵消分录，未纳入抽样。请核对{'、'.join(codes[:5])} 的原始凭证。")
     if provisional:
         from . import excel_suggestions
         choices = json.loads(subject.root_settings)
@@ -189,15 +217,20 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
         if snapshot.template_path and fields.file_digest(snapshot.template_path) != snapshot.template_digest:
             raise ValueError("模板在运行期间已变化，请重新核对。")
 
-    with TemporaryDirectory(dir=destination.parent, prefix=".audit-") as temp:
+    def generate_tb():
+        tb = trial_balance.generate(folder / "账面TB.xlsx", subject, rows, provisional=provisional)
+        return tb, fields.file_digest(tb)
+
+    # 退出时先等 Excel 释放文件，再清理临时目录。用户模板仍串行使用 Excel。
+    with TemporaryDirectory(dir=destination.parent, prefix=".audit-") as temp, ThreadPoolExecutor(max_workers=1) as pool:
         folder = Path(temp) / "draft"
         folder.mkdir()
         check()
         progress("逐户核对发生额，重算期初、发生额和期末借贷合计")
-        tb = trial_balance.generate(folder / "账面TB.xlsx", subject, rows, provisional=provisional)
-        digest = fields.file_digest(tb)
+        task = pool.submit(generate_tb)
         source.export_review(folder / "账表核对清单.html")
         if snapshot.template_path:
+            task.result()
             progress("核对用户模板并另存可填字段")
             try:
                 _template(snapshot, folder, gaps)
@@ -206,11 +239,15 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
         check()
         progress("按分录分布选择优先检查，定位原始凭证行")
         checks = _investigate(source, projects, rows, library, client, verify=check, progress=progress)
+        if highlights is not None:
+            highlights.append(checks[0])
         check()
         count = 0
 
         def data_for(paper, accounts):
             nonlocal count
+            if task.done():
+                task.result()
             count += 1
             progress(f"正在编制 {count}/{len(projects)} · {paper.name}")
             check()
@@ -226,6 +263,7 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
             prepared_by=snapshot.prepared_by, reviewed_by=snapshot.reviewed_by,
             when=datetime.now().strftime("%Y-%m-%d"), procedures_for=paper_pack.procedures, data_for=data_for)
         progress("回读交付文件，复核底稿目录与来源版本")
+        tb, digest = task.result()
         if result["papers"] != len(projects) or fields.file_digest(tb) != digest:
             raise ValueError("实际出册数量或 TB 版本与本次任务不符。")
         for path in folder.glob("*.xls*"):

@@ -1,0 +1,193 @@
+"""从同一已核对快照生成函证草稿与重分类建议，不写回账套。"""
+from collections import defaultdict
+from calendar import monthrange
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+from . import agent_tools, dxn, paper_sheets
+from .models import require_writable
+
+PAIRS = {"应收账款": "预收账款", "预收账款": "应收账款", "预付账款": "应付账款",
+         "应付账款": "预付账款", "其他应收款": "其他应付款", "其他应付款": "其他应收款"}
+
+
+def _party(item, bank):
+    if not bank:
+        party = paper_sheets.party_label(item)
+        if party and item.type_code != "excel":
+            return f"{item.code} {party}"
+        return party
+    if item.type_code == "excel":
+        return item.name if item.name.startswith(("银行账户:", "银行账号:", "银行账户：", "银行账号：")) else ""
+    return f"{item.code} {item.name}" if "银行" in item.type_name else ""
+
+
+def _collect(data, roots):
+    groups, missing = defaultdict(list), []
+    matched = {(c["account_code"], c["type_code"]) for c in data.auxiliary_checks if c["status"] == "matched"}
+    aux = defaultdict(list)
+    for v in data.auxiliary:
+        aux[v.account_code].append(v)
+    ordered = sorted(data.rows, key=lambda row: row.code)
+    for pos, row in enumerate(ordered):
+        if pos + 1 < len(ordered) and ordered[pos+1].code.startswith(row.code):
+            continue
+        root = next(r for r in roots if row.code.startswith(r.code))
+        bank = root.name == "银行存款"
+        items = aux[row.code]
+        def unresolved(reason):
+            missing.append((row.code, row.path or row.name, row.ending, reason))
+        if row.direction not in ("借", "贷") or row.ending is None:
+            unresolved("缺少余额或自然方向")
+            continue
+        if not items:
+            unresolved("缺少账户或客商辅助核算，需核对末级名称")
+            continue
+        dimensions = {v.type_code for v in items if _party(v, bank)}
+        if len(dimensions) != 1:
+            if not dimensions and len({v.type_code for v in items}) == 1:
+                missing.extend((row.code, v.name, v.ending, "缺少明确客商或账户，按原明细待核") for v in items)
+            else:
+                unresolved("存在多个维度，不能重复取数")
+            continue
+        dim = dimensions.pop()
+        items = [v for v in items if v.type_code == dim]
+        if ((row.code, dim) not in matched or any(v.ending is None or v.direction != row.direction for v in items)
+                or sum(v.ending for v in items) != row.ending):
+            unresolved("辅助与账面未核平")
+            continue
+        for v in items:
+            name = _party(v, bank)
+            if name:
+                groups[bank, name, root.name, row.direction].append(v)
+            else:
+                missing.append((row.code, v.name, v.ending, "缺少明确客商，保留原始维度"))
+    return groups, missing
+
+
+def _letter(path, subject, cutoff, name, bank, balances):
+    from docx import Document
+    from docx.shared import Pt
+    from docx.oxml.ns import qn
+    doc = Document()
+    font = doc.styles["Normal"].font
+    font.name = "Microsoft YaHei"
+    font.size = Pt(11)
+    doc.styles["Normal"].element.rPr.rFonts.set(qn("w:eastAsia"), "微软雅黑")
+    doc.add_heading("银行询证函" if bank else "往来询证函", 0)
+    doc.add_paragraph("核对草稿  /  未发出  /  账面口径待复核")
+    doc.add_paragraph(("银行及账户线索" if bank else "客商档案") + "　" + name)
+    doc.add_paragraph(f"致：{'开户行' if bank else '收函单位'}（法定全称待核）")
+    doc.add_paragraph(f"因 {subject.name} 财务报表审计需要，请核对截至 {cutoff} 的下列账面余额。"
+                      "如有差异，请注明贵方记录及原因，并直接回复受托会计师事务所。")
+    if bank:
+        doc.add_paragraph("完整账号、币种、受限情况、借款及担保等其他事项待核。本稿仅列存款线索，须按银行要求补全。")
+    table = doc.add_table(rows=0, cols=3)
+    table.style = "Table Grid"
+    for fields in [("本单位科目", "余额方向", "金额（人民币元）"), *balances]:
+        for cell, value in zip(table.add_row().cells, fields):
+            cell.text = value
+    doc.add_paragraph("回函事务所、地址、联系人及联系方式　待补")
+    doc.add_paragraph("发函单位签章及日期　____________________")
+    doc.add_heading("回函栏", 2)
+    doc.add_paragraph("□ 相符　　□ 不符，差异及原因 ____________________")
+    doc.add_paragraph("经办人、回函单位签章及日期　____________________")
+    doc.save(path)
+
+
+def _append(sheet, values):
+    from openpyxl.cell import Cell
+    cells = [Cell(sheet, value=value) for value in values]
+    for cell in cells:
+        if isinstance(cell.value, str):
+            cell.data_type = "s"
+        elif isinstance(cell.value, (float, Decimal)):
+            cell.number_format = '#,##0.00;[Red]-#,##0.00'
+    sheet.append(cells)
+
+
+def generate(snapshot, destination, kinds, *, current=lambda: True, progress=lambda s: None):
+    from openpyxl import Workbook
+    if not kinds or not set(kinds) <= {"bank", "trade", "reclass"} or not current():
+        raise ValueError("任务或项目范围无效，请重新核对。")
+    subject = snapshot.subject
+    roots = [r for r in snapshot.rows if r.level == 1 and r.basis == "book" and
+             (r.name == "银行存款" and "bank" in kinds or r.name in PAIRS and {"trade", "reclass"} & set(kinds))]
+    if not roots:
+        raise ValueError("未找到对应的银行存款或往来科目，请核对一级名称。")
+    codes = tuple(r.code for r in roots)
+    data = dxn.read_paper_data(subject, codes, snapshot.install_path, with_journal=False)
+    agent_tools._validate_paper_data(snapshot, data, [r for r in snapshot.rows if r.code.startswith(codes)])
+    groups, missing = _collect(data, roots)
+    cutoff = date(subject.year, subject.month, monthrange(subject.year, subject.month)[1]).isoformat()
+    dest = Path(destination).absolute()
+    if dest.exists():
+        raise FileExistsError("目标已存在，请另存。")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    require_writable(dest.parent)
+    pending = []
+    with TemporaryDirectory(dir=dest.parent, prefix=".letters-") as tmp:
+        folder = Path(tmp)/"draft"
+        folder.mkdir()
+        book = Workbook()
+        index = book.active
+        index.title = "函证清单"
+        _append(index, ["文件", "对象（档案线索）", "科目", "自然方向", "账面期末", "主体", "截止日", "状态"])
+        detail = book.create_sheet("来源明细")
+        _append(detail, ["对象", "一级科目", "科目编码", "原核算项目", "来源行或项目编码", "自然方向", "期末余额"])
+        review = book.create_sheet("待核")
+        _append(review, ["科目", "名称或维度", "账面余额", "待核原因"])
+        for item in missing:
+            _append(review, item)
+        if missing:
+            pending.append(f"{len(missing)} 项无法唯一识别或核平，见清单的待核页。")
+        if "reclass" in kinds:
+            adj = book.create_sheet("重分类建议")
+            _append(adj, ["客商", "原科目", "账面余额", "建议借方", "建议贷方", "借贷各计", "依据及限制", "主体", "截止日"])
+        letters = defaultdict(list)
+        for (bank, name, account, side), items in sorted(groups.items()):
+            balance = sum(v.ending for v in items)
+            for v in items:
+                _append(detail, [name, account, v.account_code, v.name, v.code, side, v.ending])
+            if not bank and balance < 0 and "reclass" in kinds:
+                other = PAIRS[account]
+                debit, credit = (account, other) if side == "借" else (other, account)
+                _append(adj, [name, account, balance, debit, credit, -balance,
+                              "同户同科目反向余额，须核对合同、抵销条件及适用列报，未入账", subject.name, cutoff])
+            if ("bank" if bank else "trade") in kinds:
+                letters[bank, name].append((account, side, balance))
+        for i, ((bank, name), entries) in enumerate(letters.items(), 1):
+            if not current():
+                raise ValueError("项目已切换，未交付。")
+            title = "银行询证函" if bank else "往来询证函"
+            progress(f"正在生成{title} {i}/{len(letters)}")
+            filename = f"{i:04d} {title}草稿.docx"
+            balances = []
+            for account, side, balance in entries:
+                direction = side if balance >= 0 else ("借" if side == "贷" else "贷")
+                balances.append((account, direction, f"{abs(balance):,.2f}"))
+                _append(index, [filename, name, account, side, balance, subject.name, cutoff, "待复核，未发送"])
+            _letter(folder/filename, subject, cutoff, name, bank, balances)
+        for bank, kind, label in [(True, "bank", "银行"), (False, "trade", "往来")]:
+            if kind in kinds:
+                pending.append(f"{label}询证函 {sum(b == bank for b, _ in letters)} 份，收函信息及范围待核。")
+        if "reclass" in kinds:
+            pending.append(f"生成清单内有 {adj.max_row - 1} 条重分类建议，未调整账面数。")
+        for sheet in book:
+            sheet.freeze_panes = "B2"
+            sheet.auto_filter.ref = sheet.dimensions
+            for col in sheet.columns:
+                sheet.column_dimensions[col[0].column_letter].width = min(70, max(17, max(len(str(c.value))*2+3 for c in col)))
+        book.save(folder/"生成清单.xlsx")
+        book.close()
+        for path in folder.iterdir():
+            with ZipFile(path) as archive:
+                if archive.testzip():
+                    raise ValueError("草稿校验失败。")
+        if not dxn.validate_paper_data_source(data) or not current():
+            raise ValueError("项目或来源已变化，请重新复核。")
+        folder.rename(dest)
+    return dest, len(letters) + int("reclass" in kinds), pending
