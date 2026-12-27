@@ -23,7 +23,9 @@ def _party(item, bank):
             return f"{item.code} {party}"
         return party
     if item.type_code == "excel":
-        return item.name if item.name.startswith(("银行账户:", "银行账号:", "银行账户：", "银行账号：")) else ""
+        accounts = [part.strip() for part in item.name.split(" / ")
+                    if re.fullmatch(r"银行(?:账户|账号)[:：]\s*\S.*", part.strip())]
+        return accounts[0] if len(accounts) == 1 else ""
     return f"{item.code} {item.name}" if "银行" in item.type_name else ""
 
 
@@ -43,9 +45,14 @@ def _collect(data, roots, allow_leaves):
     groups, missing = defaultdict(list), []
     matched = {(c["account_code"], c["type_code"]) for c in data.auxiliary_checks if c["status"] == "matched"}
     configured = {c["account_code"] for c in data.auxiliary_checks}
-    aux = defaultdict(list)
+    ambiguous = tuple(c["account_code"] for c in data.auxiliary_checks if c["status"] == "ambiguous")
+    aux, namespaces = defaultdict(list), defaultdict(set)
+    banks = tuple(root.code for root in roots if root.name == "银行存款")
     for v in data.auxiliary:
         aux[v.account_code].append(v)
+        namespaces[_party(v, v.account_code.startswith(banks))].add(v.type_code)
+    # 仅上层有客商辅助时，按上层核平的客商取数，不再重复取其下业务分类。
+    # 上下层都有辅助时，沿用最细一级，避免重复加总。
     ordered = sorted(data.rows, key=lambda row: row.code)
     leaves = [row for pos, row in enumerate(ordered)
               if pos + 1 == len(ordered) or not ordered[pos + 1].code.startswith(row.code)]
@@ -55,7 +62,15 @@ def _collect(data, roots, allow_leaves):
         if (all(r.ending is not None and r.direction == root.direction for r in children)
                 and sum(r.ending for r in children) == root.ending):
             balanced.add(root.code)
-    for row in leaves:
+    auxiliary_codes = sorted(aux)
+    lowest = {code for i, code in enumerate(auxiliary_codes)
+              if i + 1 == len(auxiliary_codes) or not auxiliary_codes[i + 1].startswith(code)}
+    selected = {row.code for row in leaves} | lowest
+    covered = None
+    for row in ordered:
+        if row.code not in selected or (covered and row.code.startswith(covered)):
+            continue
+        covered = row.code
         root = next(r for r in roots if row.code.startswith(r.code))
         bank = root.name == "银行存款"
         items = aux[row.code]
@@ -64,12 +79,16 @@ def _collect(data, roots, allow_leaves):
         if row.direction not in ("借", "贷") or row.ending is None:
             unresolved("缺少余额或自然方向")
             continue
+        if root.code not in balanced:
+            unresolved("末级余额与一级科目未核平，需复核")
+            continue
         if not items:
+            if row.code.startswith(ambiguous):
+                unresolved("上级或当前科目核算维度不明确，需核对客商或账户")
+                continue
             name = _leaf_label(row, bank) if allow_leaves and row.code not in configured else ""
             if not name:
                 unresolved("缺少账户或客商辅助核算，需核对末级名称")
-            elif root.code not in balanced:
-                unresolved("末级余额与一级科目未核平，需复核")
             else:
                 groups[bank, name, root.name, row.direction].append(AuxiliaryBalanceRow(
                     row.code, row.name, "leaf", "末级科目", row.code, row.path or row.name,
@@ -91,6 +110,8 @@ def _collect(data, roots, allow_leaves):
         for v in items:
             name = _party(v, bank)
             if name:
+                if len(namespaces[name]) > 1:
+                    name = f"{name}（{v.type_name} / {v.type_code}）"
                 groups[bank, name, root.name, row.direction].append(v)
             else:
                 missing.append((row.code, v.name, v.ending, "缺少明确客商，保留原始维度"))
@@ -148,6 +169,13 @@ def generate(snapshot, destination, kinds, *, data=None, current=lambda: True, p
     if not roots:
         raise ValueError("未找到对应的银行存款或往来科目，请核对一级名称。")
     codes = tuple(r.code for r in roots)
+    if any(c.startswith(other) for c in codes for other in codes if c != other):
+        raise ValueError("函证范围内一级科目编码前缀重叠，请核对科目层级。")
+    def in_scope(row):
+        return row.code in codes or (row.level > 1 and any(
+            row.code.startswith(root.code) and row.path.startswith((root.path or root.name) + "/") for root in roots))
+
+    expected = [r for r in snapshot.rows if in_scope(r)]
     is_excel = isinstance(subject, excel_source.ExcelSubject)
     if data is None:
         data = dxn.read_paper_data(subject, codes, snapshot.install_path, with_journal=False)
@@ -157,15 +185,16 @@ def generate(snapshot, destination, kinds, *, data=None, current=lambda: True, p
             source /= "data"
         if data.source_path and Path(data.source_path).resolve() != source:
             raise ValueError("复用的取数来源与当前项目不一致，请重新读取。")
-        data = replace(data, codes=codes, rows=tuple(r for r in data.rows if r.code.startswith(codes)),
-                       auxiliary=tuple(v for v in data.auxiliary if v.account_code.startswith(codes)),
-                       auxiliary_checks=tuple(c for c in data.auxiliary_checks if c["account_code"].startswith(codes)),
+        scope = {r.code for r in expected}
+        data = replace(data, codes=codes, rows=tuple(r for r in data.rows if in_scope(r)),
+                       auxiliary=tuple(v for v in data.auxiliary if v.account_code in scope),
+                       auxiliary_checks=tuple(c for c in data.auxiliary_checks if c["account_code"] in scope),
                        journal=None)
         if any((v.subject_id and v.subject_id != subject.id) or (v.ledger_id and v.ledger_id != subject.ledger_id)
                or (v.year and v.year != subject.year) or (v.month and v.month != subject.month)
                for v in data.auxiliary):
             raise ValueError("辅助明细的主体、账套或期间不一致，请重新读取。")
-    agent_tools._validate_paper_data(snapshot, data, [r for r in snapshot.rows if r.code.startswith(codes)])
+    agent_tools._validate_paper_data(snapshot, data, expected)
     groups, missing = _collect(data, roots, allow_leaves=not is_excel)
     cutoff = date(subject.year, subject.month, monthrange(subject.year, subject.month)[1]).isoformat()
     dest = Path(destination).absolute()
@@ -190,6 +219,8 @@ def generate(snapshot, destination, kinds, *, data=None, current=lambda: True, p
         if missing:
             pending.append(f"{len(missing)} 项无法唯一识别或核平，见清单的待核页。")
         if "reclass" in kinds:
+            total = largest = Decimal(0)
+            largest_name = ""
             adj = book.create_sheet("重分类建议")
             _append(adj, ["客商", "原科目", "账面余额", "建议借方", "建议贷方", "借贷各计", "依据及限制", "主体", "截止日"])
         letters = defaultdict(list)
@@ -198,6 +229,9 @@ def generate(snapshot, destination, kinds, *, data=None, current=lambda: True, p
             for v in items:
                 _append(detail, [name, account, v.account_code, v.name, v.code, side, v.ending])
             if not bank and balance < 0 and "reclass" in kinds:
+                total += -balance
+                if -balance > largest:
+                    largest, largest_name = -balance, name
                 other = PAIRS[account]
                 debit, credit = (account, other) if side == "借" else (other, account)
                 _append(adj, [name, account, balance, debit, credit, -balance,
@@ -220,7 +254,11 @@ def generate(snapshot, destination, kinds, *, data=None, current=lambda: True, p
             if kind in kinds:
                 pending.append(f"{label}询证函 {sum(b == bank for b, _ in letters)} 份，收函信息及范围待核。")
         if "reclass" in kinds:
-            pending.append(f"生成清单内有 {adj.max_row - 1} 条重分类建议，未调整账面数。")
+            if total:
+                pending.append(f"重分类建议 {adj.max_row - 1} 条，借贷各计 {total:,.2f} 元。"
+                               f"最大一笔为 {largest_name}，{largest:,.2f} 元。未调整账面数。")
+            else:
+                pending.append("已核平且可识别的客商中没有反向余额，未调整账面数。")
         for sheet in book:
             sheet.freeze_panes = "B2"
             sheet.auto_filter.ref = sheet.dimensions

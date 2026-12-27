@@ -810,7 +810,7 @@ def _append_message(app, role, text):
         _scroll_latest(app)
 
 
-def _show_delivery(app, count, *, folder=None):
+def _show_delivery(app, count, *, folder=None, details=()):
     if not count:
         return
     chat = app.agent_chat
@@ -822,20 +822,40 @@ def _show_delivery(app, count, *, folder=None):
         except OSError as exc:
             messagebox.showerror("无法打开", str(exc), parent=app)
 
-    button = ttk.Button(chat, text=f"打开文件夹 · {count} 个文件" if folder else f"查看 {count} 个文件",
+    button = ttk.Button(chat, text=f"文件夹 · {count} 项" if folder else f"查看 {count} 个文件",
                         style="Quiet.TButton",
                         command=lambda: open_result(folder) if folder else app.agent_arrange(show_details=True))
     chat.configure(state="normal")
     start = chat.index("end-1c")
     chat.window_create(start, window=button)
     if folder:
-        for name, title in (("生成清单.xlsx", "生成清单"), ("交付说明.txt", "抽查依据"), ("账面TB.xlsx", "账面 TB")):
+        for name, title in (("生成清单.xlsx", "生成清单"), ("00 底稿总目录与待补资料.xlsx", "底稿总目录"),
+                            ("交付说明.txt", "抽查依据"), ("账面TB.xlsx", "账面 TB")):
             path = folder / name
             if path.is_file():
                 link = ttk.Button(chat, text=title, style="Quiet.TButton", command=lambda p=path: open_result(p))
                 chat.window_create("end", window=link, padx=4)
     chat.insert("end", "\n")
     chat.tag_add("delivery", start, "end-1c")
+    if details:
+        # 每轮单独折叠，翻阅早先结果时不抢回滚动位置。
+        toggle = ttk.Button(chat, text="展开核查过程  ▾", style="Quiet.TButton")
+        tag = f"trial-details-{toggle}"
+        start = chat.index("end-1c")
+        chat.window_create("end", window=toggle)
+        chat.insert("end", "\n")
+        chat.tag_add("delivery", start, "end-1c")
+        chat.tag_configure(tag, elide=True)
+        chat.insert("end", "\n".join(details) + "\n", ("sys", tag))
+
+        def show_details():
+            hidden = chat.tk.getboolean(chat.tag_cget(tag, "elide"))
+            chat.tag_configure(tag, elide=not hidden)
+            toggle.configure(text="收起核查过程  ▴" if hidden else "展开核查过程  ▾")
+            if hidden:
+                chat.see(tag + ".first")
+
+        toggle.configure(command=show_details)
     chat.configure(state="disabled")
     if follow:
         _scroll_latest(app)
@@ -1191,6 +1211,34 @@ def _annual_trial(app, source, choices, *, client=None, origin="本地建议"):
     app._async("正在复核两份原表…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
 
 
+def _trial_reply(snapshot, data, count, pending, highlights):
+    subject = snapshot.subject
+    lines = [f"**{subject.name} · {subject.year} 年度**",
+             f"账面 TB 已核平，已生成 **{count} 册底稿**，供你复核。"]
+    if data.journal is None and not any("缺少序时账" in p for p in pending[:2]):
+        lines.append("缺少序时账，暂时无法抽查凭证。")
+    elif data.journal is not None and not data.journal.complete and not any("已截断" in p for p in pending[:2]):
+        lines.append(f"**分录未读全**，只在已读的 {len(data.journal):,} 条中抽查。")
+    if pending:
+        lines.append(f"有 **{len(pending)} 项待核**，建议先看以下内容。")
+        lines.extend(f"- {item}" for item in pending[:2])
+    elif data.journal and data.journal.complete:
+        red = sum((line.debit or 0) < 0 or (line.credit or 0) < 0 for line in data.journal)
+        if red:
+            lines.append(f"发现 **{red:,} 条红字分录**。建议先查冲销依据和审批记录，再核对年末交易的入账期间。")
+        else:
+            lines.append("建议先看抽查依据，核对原始单据和入账期间。")
+    if any(word in item for item in highlights for word in ("中断", "不可用", "未完成", "未调用", "未给出")):
+        lines.append("模型未完成全部核查，请展开核查过程查看本地执行情况。")
+    details = [f"读取 {len(data.rows):,} 个科目、{len(data.auxiliary):,} 条辅助明细、"
+               f"{len(data.journal or ()):,} 条分录。"]
+    details.extend(item.replace(" · ", "\n") for item in highlights)
+    if len(pending) > 2:
+        details.append(f"其他 {len(pending) - 2} 项待核")
+        details.extend(f"• {item}" for item in pending[2:])
+    return "\n".join(lines), details
+
+
 def _dxn_trial(app, subject, install, kinds, *, only_letters=False, local=False, expected=None):
     from . import audit_job, dxn, ledger_chat
     if not only_letters and subject.month != 12:
@@ -1216,6 +1264,8 @@ def _dxn_trial(app, subject, install, kinds, *, only_letters=False, local=False,
         def work():
             if subject not in dxn.list_subjects(subject.project_path):
                 raise ValueError("项目底稿已变化，请重新选择账套。")
+            app._post(lambda: _live_status(app, "正在读取科目和辅助明细…" if only_letters
+                                          else "正在读取全年科目、辅助明细和凭证…"))
             data = dxn.read_paper_data(subject, None, install, with_journal=not only_letters)
             if not data.rows or not dxn.validate_paper_data_source(data):
                 raise ValueError("科目缺失或来源已变化，请重新读取。")
@@ -1242,11 +1292,9 @@ def _dxn_trial(app, subject, install, kinds, *, only_letters=False, local=False,
                 dest, count, pending = result
                 app._audit("annual_trial", papers=count, gaps=len(pending))
                 app.agent_state_var.set("底稿已生成 · 待复核")
-                ledger_chat._say(app, f"**{snapshot.subject.name} · {snapshot.subject.year} 年度**\n账面 TB 已核平，生成 **{count} 册底稿**。"
-                    f"读取 {len(data.rows)} 个科目、{len(data.auxiliary)} 条辅助明细、{len(data.journal or ())} 条分录。\n"
-                    + "\n".join(highlights) + (f"\n**另有 {len(pending)} 项待核**\n" if pending else "")
-                    + "\n".join(f"- {p}" for p in pending[:3]))
-                _show_delivery(app, len(list(dest.iterdir())), folder=dest)
+                reply, details = _trial_reply(snapshot, data, count, pending, highlights)
+                ledger_chat._say(app, reply)
+                _show_delivery(app, len(list(dest.iterdir())), folder=dest, details=details)
             if kinds:
                 _generate_letters(app, kinds, snapshot, data=data)
         app._async("正在校验鼎信诺副本与辅助明细…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
@@ -1370,8 +1418,13 @@ def _generate_letters(app, kinds, snapshot=None, *, data=None):
     def done(result):
         folder, count, pending = result
         app._audit("confirmation_drafts", count=count, pending=len(pending))
-        ledger_chat._say(app, f"**已完成本地核对**，草稿已保存，未发函、未改账。\n"
-                         + "\n".join(f"- {p}" for p in pending[:4]))
+        letters = bool({"bank", "trade"} & set(kinds))
+        title = "函证草稿" if letters else "重分类建议"
+        if letters and "reclass" in kinds:
+            title += "与重分类建议"
+        items = [p.replace("，收函信息及范围待核。", "。") for p in pending]
+        ledger_chat._say(app, f"**{title}**\n" + "\n".join(f"- {p}" for p in items)
+                         + ("\n尚未发函。请先核对收函信息和范围。" if letters else ""))
         _show_delivery(app, len(list(folder.iterdir())), folder=folder)
     app._async("正在复核明细与余额…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
 
@@ -1798,6 +1851,9 @@ def _clear(app):
     app.agent_chat_turns = []
     app.agent_chat.configure(state="normal")
     app.agent_chat.delete("1.0", "end")
+    for tag in app.agent_chat.tag_names():
+        if tag.startswith("trial-details-"):
+            app.agent_chat.tag_delete(tag)
     app.agent_bubbles.clear()
     app.agent_turn_avatar = None
     app.agent_avatar_canvas = None

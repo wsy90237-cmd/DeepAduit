@@ -1040,7 +1040,7 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
         "accounts": grouped, "presentation_direction": direction, "is_pl": is_pl,
         "auxiliary": auxiliary, "leaves": leaves_by_account,
         "auxiliary_checks": tuple(paper_data.auxiliary_checks) if paper_data is not None else (),
-        "source": "金额来源：本机账套（" + (("序时簿结转核对，缺失留空" if rows[0].subject_id.startswith("excel-") else "独立发生额") if is_pl else "科目余额") + ("、已选客商辅助核算" if auxiliary else "") + "）",
+        "source": "金额来源：本机账套（" + (("序时簿结转核对，缺失留空" if rows[0].subject_id.startswith("excel-") else "独立发生额") if is_pl else "科目余额") + ("、已选辅助核算" if auxiliary else "") + "）",
         "audit_notes": notes,
         "procedure_notes": narrative.get("procedure_notes") or [],
         "disclosure_notes": narrative.get("disclosure_notes") or [],
@@ -1190,6 +1190,37 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
 SUMMARY_NAME = "00 底稿总目录与待补资料.xlsx"
 
 
+def _verify_written_details(book, index, accounts, data, is_pl):
+    """回读已保存的明细，逐行对照来源，保留零、缺值与借贷方向的区别。"""
+    expected = {}
+    auxiliary = {}
+    if not is_pl:
+        for item in data.auxiliary:
+            auxiliary.setdefault(item.account_code, []).append(item)
+    for account in accounts:
+        for leaf in _leaf_rows(data.rows, account):
+            for item in auxiliary.get(leaf.code, [leaf]):
+                marker = (f"1:K{dxn_code(leaf.code, leaf.level)}" if item is leaf else
+                          f"辅助核算:{leaf.code}/{item.type_code}/{item.code}")
+                if marker in expected:
+                    raise ValueError(f"{index} 明细来源标记重复：{marker}")
+                amounts = ((*item.monthly_amounts, item.period_amount, item.previous_period_amount)
+                           if is_pl else (item.opening, item.debit, item.credit, item.ending))
+                expected[marker] = (item.name, item.direction, *amounts)
+    count = len(expected)
+    columns = (*range(5, 18), 21) if is_pl else (5, 10, 11, 14)
+    for row in book[f"{index} 明细表"].values:
+        marker = row[0]
+        if not str(marker).startswith(("1:K", "辅助核算:")):
+            continue
+        actual = (row[3], row[4], *(money(row[i]) for i in columns))
+        if expected.pop(marker, None) != actual:
+            raise ValueError(f"{index} 明细回读与来源不一致：{marker}")
+    if expected:
+        raise ValueError(f"{index} 明细回读缺少 {len(expected)} 行")
+    return count
+
+
 def build_all(folder, *, subject_label, rows, resolve, papers=(), prepared_by="", reviewed_by="",
               when="", procedures_for=None, journals=None, sampler=None, evidence_for=None, data_for=None):
     """按报表项目批量生成整套底稿，并输出总目录与待补资料汇总。
@@ -1199,7 +1230,7 @@ def build_all(folder, *, subject_label, rows, resolve, papers=(), prepared_by=""
     """
     target_dir = Path(folder)
     target_dir.mkdir(parents=True, exist_ok=True)
-    produced, pending_rows = [], []
+    produced, pending_rows, verified = [], [], []
     seen_papers = set()
     for paper in papers:
         index_no = getattr(paper, "index_no", "") or WAIT
@@ -1230,6 +1261,10 @@ def build_all(folder, *, subject_label, rows, resolve, papers=(), prepared_by=""
         saved = load_workbook(path, read_only=True, keep_links=False)
         try:
             sheet_count = len(saved.sheetnames)
+            if data is not None and not accounts[0].subject_id.startswith("excel-"):
+                is_pl = accounts[0].is_profit_loss or index_no.startswith(("4-", "5-"))
+                checked = _verify_written_details(saved, index_no, accounts, data, is_pl)
+                verified.append(f"{index_no} {name} · {checked} 行明细与账套一致")
         finally:
             saved.close()
         produced.append({
@@ -1248,7 +1283,7 @@ def build_all(folder, *, subject_label, rows, resolve, papers=(), prepared_by=""
     summary = _summary_book(target_dir / SUMMARY_NAME, subject_label, produced, pending_rows,
                             prepared_by=prepared_by, reviewed_by=reviewed_by, when=when)
     return {"files": [item["file"] for item in produced], "summary": summary,
-            "papers": len(produced), "pending": len(pending_rows)}
+            "papers": len(produced), "pending": len(pending_rows), "verified": verified}
 
 
 def _summary_book(path, subject_label, produced, pending_rows, *, prepared_by="", reviewed_by="",

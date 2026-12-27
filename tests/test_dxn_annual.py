@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
-from tb_autofill import audit_job, confirmations, dxn, ledger_chat, paper_sheets
+from tb_autofill import audit_job, dxn_paper, confirmations, dxn, ledger_chat, paper_sheets
 from tb_autofill.models import Subject
 
 
@@ -113,3 +113,37 @@ class AnnualTests(TestCase):
             ledger_chat.start(app, "读取鼎信诺合成验证有限公司2025年账套，用DeepSeek试跑全套底稿，生成银行和往来询证函，负数客商重分类", [], [])
         trial.assert_called_once_with(app, self.subject, "", {"bank", "trade", "reclass"},
                                       only_letters=False, local=False)
+
+    def test_unknown_or_incomplete_entries_do_not_report_false_imbalance(self):
+        data = database(self.source).paper_data(self.subject, None)
+        self.assertEqual(audit_job._voucher_gaps(data.journal), [])
+        data.journal.pop()
+        self.assertIn("40.00", audit_job._voucher_gaps(data.journal)[0])
+        data.journal.complete = False
+        self.assertEqual(audit_job._voucher_gaps(data.journal), [])
+
+    def test_readback_rejects_missing_duplicate_and_wrong_amounts(self):
+        from openpyxl import Workbook
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "1-010 明细表"
+        data = database(self.source).paper_data(self.subject, None)
+        root = next(r for r in data.rows if r.code == "1002")
+        def verify():
+            return dxn_paper._verify_written_details(book, "1-010", [root], data, False)
+        for a in data.auxiliary:
+            if a.account_code == root.code:
+                sheet.append([f"辅助核算:{a.account_code}/{a.type_code}/{a.code}", "", "", a.name,
+                              a.direction, a.opening, None, None, None, None, a.debit, a.credit, None, None, a.ending])
+        self.assertEqual(verify(), 2)
+        sheet["O2"] = 1
+        with self.assertRaisesRegex(ValueError, "不一致"):
+            verify()
+        sheet["O2"] = 0
+        sheet.append([c.value for c in sheet[2]])
+        with self.assertRaisesRegex(ValueError, "不一致"):
+            verify()
+        sheet.delete_rows(2, 2)
+        with self.assertRaisesRegex(ValueError, "缺少"):
+            verify()
+        book.close()

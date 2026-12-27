@@ -228,6 +228,24 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
     return _deliver(snapshot, destination, source, projects, gaps, library, progress, current, provisional, client, highlights)
 
 
+def _voucher_gaps(journal):
+    """仅在完整总体上按月、凭证种类和编号检查借贷平衡。"""
+    if not journal or not journal.complete:
+        return []
+    totals, missing = {}, 0
+    for line in journal:
+        if not line.voucher or (line.debit is None and line.credit is None):
+            missing += 1
+            continue
+        key = (line.month, line.voucher)
+        totals[key] = totals.get(key, 0) + (line.debit or 0) - (line.credit or 0)
+    gaps = [f"{missing} 条分录缺少凭证号或金额，无法完整核对凭证。"] if missing else []
+    for (month, voucher), diff in sorted(totals.items()):
+        if diff:
+            gaps.append(f"{month} 月 {voucher} 借贷差额 {diff:,.2f} 元，请核对原凭证及分录范围。")
+    return gaps
+
+
 def run_dxn(snapshot, destination, data, *, client=None, progress=lambda text: None, current=lambda: True,
             highlights=None):
     """年度任务复用已读取的一致副本，不逐册重启数据库。"""
@@ -250,6 +268,8 @@ def run_dxn(snapshot, destination, data, *, client=None, progress=lambda text: N
     if data.journal is None:
         gaps.append("缺少序时账，未执行凭证抽查。")
     else:
+        progress("正在逐张核对凭证借贷平衡")
+        gaps.extend(_voucher_gaps(data.journal))
         if not data.journal.complete:
             gaps.append(f"序时账已截断，仅在已读 {len(data.journal)} 条分录中选样。")
         codes = {r.code for r in rows}
@@ -314,6 +334,10 @@ def _deliver(snapshot, destination, source, projects, gaps, library, progress, c
             check(verify_source=False)
             if is_dxn:
                 data = _dxn_slice(source, accounts)
+                if data.journal is not None and data.journal.complete:
+                    for label, status, note in dxn_paper._journal_detail_checks(data.rows, accounts, data.journal):
+                        if status != "相符":
+                            gaps.append(f"{paper.name} · {label}：{note}")
             else:
                 data = excel_source._paper_from_snapshot(source, subject, rows, [a.code for a in accounts],
                                                          True, len(source.entries))
@@ -340,6 +364,7 @@ def _deliver(snapshot, destination, source, projects, gaps, library, progress, c
                    "鼎信诺损益取自独立发生额，上年账面数未经审定。" if is_dxn else
                    "本期损益只在能识别整张结转损益凭证时计算，上期发生额未提供。",
                    f"账面 TB SHA-256  {digest}", "", "待核事项", *gaps, "", *checks, "",
+                   *(["逐册回读", *result["verified"], ""] if result.get("verified") else []),
                    "来源文件", *(f"{Path(path).name}  {sha}" for path, _, _, sha in fingerprints)]
         (folder / "交付说明.txt").write_text("\n".join(summary), encoding="utf-8-sig")
         check()
