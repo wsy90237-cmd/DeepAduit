@@ -1,4 +1,5 @@
 """从同一企业账表快照交付账面 TB、底稿和未决事项。"""
+from dataclasses import replace
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -7,8 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from . import ai, sampling, agent_tools, audit_index, dxn_paper, excel_source, fields, matching, paper_pack, trial_balance, workbook
-from .models import ledger_digest, require_writable
+from . import ai, sampling, agent_tools, audit_index, dxn, dxn_paper, excel_source, fields, matching, paper_pack, trial_balance, workbook
+from .models import JournalRows, PaperData, ledger_digest, require_writable
 
 
 def plan(rows, library):
@@ -17,7 +18,7 @@ def plan(rows, library):
     gaps = []
     for item in unknown:
         code = item["code"]
-        children = {row.code for row in rows if row.level == 2 and row.code.startswith(code + ".")}
+        children = {row.code for row in rows if row.level == 2 and row.code.startswith(code) and row.path.rpartition("/")[0] == item["name"]}
         if children and children <= covered:
             continue
         gaps.append(f"{code} {item['name']}：未确定报表项目，保留在账面 TB，暂不出册。")
@@ -55,19 +56,39 @@ def _template(snapshot, folder, gaps):
         gaps.append("用户模板无可安全写入的空白字段，已保留复核清单。")
 
 
+def _dxn_slice(data, accounts):
+    codes = tuple(a.code for a in accounts)
+    rows = tuple(r for r in data.rows if any(r == a or (
+        a.path and r.code.startswith(a.code) and r.path.startswith(a.path + "/")) for a in accounts))
+    selected = {r.code for r in rows}
+    journal = data.journal
+    if journal is not None:
+        journal = JournalRows((line for line in journal if line.code in selected), complete=journal.complete)
+    return replace(data, codes=codes, rows=rows, journal=journal,
+                   auxiliary=tuple(a for a in data.auxiliary if a.account_code in selected),
+                   auxiliary_checks=tuple(c for c in data.auxiliary_checks if c["account_code"] in selected))
+
+
+def _negative(line):
+    return (line.debit or 0) < 0 or (line.credit or 0) < 0
+
+
 def _investigate(source, projects, rows, library, client, *, verify=lambda: None, progress=lambda text: None):
     """模型只选检查项目和方法，行号、金额、命中结果均来自本地。"""
     grouped = {}
     for paper in projects:
         accounts = dxn_paper.group_accounts(rows, paper, lambda c, n: audit_index.resolve(c, n, library)[0])
-        groups = excel_source.journals(source, [r.code for r in accounts], len(source.entries))
-        # 同一原行可能同时归入父、子科目，统计与抽查只算一次。
-        items = list({line.line: line for group in groups.values() for line in group
-                      if not sampling.is_profit_closing(line)}.values())
+        if isinstance(source, PaperData):
+            lines = _dxn_slice(source, accounts).journal or ()
+        else:
+            groups = excel_source.journals(source, [r.code for r in accounts], len(source.entries))
+            lines = (line for group in groups.values() for line in group)
+        # 鼎信诺的分录号可在不同凭证中重复，不能只按行号去重。
+        items = list(dict.fromkeys(line for line in lines if not sampling.is_profit_closing(line)))
         if items:
             grouped[paper.index_no] = items
     facts = [{"index": key, "lines": len(items), "december": sum(i.month == 12 for i in items),
-              "negative": sum(i.debit < 0 or i.credit < 0 for i in items)} for key, items in grouped.items()]
+              "negative": sum(_negative(i) for i in items)} for key, items in grouped.items()]
     names = {paper.index_no: paper.name for paper in projects}
     actions = {"cutoff": "截止测试", "negative": "红字核查", "sample": "凭证抽查"}
     followup = {"cutoff": "核对原始单据日期与入账期间，补查次年年初记录",
@@ -78,21 +99,21 @@ def _investigate(source, projects, rows, library, client, *, verify=lambda: None
     def inspect(index, action):
         lines = grouped[index]
         if action == "cutoff":
-            ranked = [item for item, _ in sampling.cutoff(lines, source.year, 12, limit=len(lines))]
+            ranked = [item for item, _ in sampling.cutoff(lines, rows[0].year if isinstance(source, PaperData) else source.year, 12, limit=len(lines))]
         elif action == "negative":
-            ranked = sorted((i for i in lines if i.debit < 0 or i.credit < 0), key=lambda i: -i.amount)
+            ranked = sorted((i for i in lines if _negative(i)), key=lambda i: -i.amount)
         else:
             ranked = sorted((i for i in lines if i.amount), key=lambda i: -i.amount)
         # 先覆盖不同凭证。另一检查仍可核对同一凭证的其他原行。
         unique = {}
         for item in ranked:
-            if item.line not in seen_lines:
+            if item not in seen_lines:
                 unique.setdefault((item.month, item.voucher), item)
         if ranked and not unique:
             overlaps.add((index, action))
         keys = sorted(unique, key=vouchers.__contains__)[:3]
         picked = [unique[key] for key in keys]
-        seen_lines.update(i.line for i in picked)
+        seen_lines.update(picked)
         vouchers.update(keys)
         results[index, action] = picked
         return len(picked)
@@ -204,15 +225,54 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
             gaps.insert(0, "请核对名称、方向和类别：" + "、".join(
                 f"{code} {choices[code][0]}（{choices[code][1]}）" for code in pending) + "。")
         gaps.append("试跑按建议名称和方向汇总，尚未经人工确认。")
+    return _deliver(snapshot, destination, source, projects, gaps, library, progress, current, provisional, client, highlights)
+
+
+def run_dxn(snapshot, destination, data, *, client=None, progress=lambda text: None, current=lambda: True,
+            highlights=None):
+    """年度任务复用已读取的一致副本，不逐册重启数据库。"""
+    subject, rows = snapshot.subject, snapshot.rows
+    if isinstance(subject, excel_source.ExcelSubject) or subject.month != 12:
+        raise ValueError("年度核查需要鼎信诺十二月账套。")
+    if not rows or tuple(rows) != data.rows or {r.code for r in rows if r.level == 1} != set(data.codes):
+        raise ValueError("年度账套快照或一级科目范围不一致，请重新读取。")
+    if not subject.ledger_id:
+        subject = replace(subject, ledger_id=rows[0].ledger_id)
+        snapshot = replace(snapshot, subject=subject)
+    identity = (subject.id, subject.ledger_id, subject.year, subject.month)
+    if (not subject.ledger_id or any((r.subject_id, r.ledger_id, r.year, r.month) != identity or r.basis != "book"
+                                     for r in rows) or Path(data.source_path) != dxn._data_dir(subject.project_path)):
+        raise ValueError("年度科目来源与当前主体、账套或期间不一致。")
+    library = snapshot.paper_library or audit_index.bundled()
+    projects, gaps = plan(rows, library)
+    gaps.extend(data.warnings)
+    gaps.extend(f"{c['account_code']}：{c['note']}" for c in data.auxiliary_checks if c["status"] != "matched")
+    if data.journal is None:
+        gaps.append("缺少序时账，未执行凭证抽查。")
+    else:
+        if not data.journal.complete:
+            gaps.append(f"序时账已截断，仅在已读 {len(data.journal)} 条分录中选样。")
+        codes = {r.code for r in rows}
+        missing = sum(line.code not in codes for line in data.journal)
+        if missing:
+            gaps.append(f"序时账中有 {missing} 条分录未匹配科目，未纳入抽样。")
+    return _deliver(snapshot, destination, data, projects, gaps, library, progress, current, False, client, highlights)
+
+
+def _deliver(snapshot, destination, source, projects, gaps, library, progress, current, provisional, client, highlights):
+    subject, rows = snapshot.subject, snapshot.rows
+    is_dxn = isinstance(source, PaperData)
     destination = Path(destination).absolute()
     if destination.exists():
         raise FileExistsError("已有同名交付文件夹，请另选位置。")
     destination.parent.mkdir(parents=True, exist_ok=True)
     require_writable(destination.parent)
 
-    def check():
+    def check(*, verify_source=True):
         if not current():
             raise ValueError("项目已切换或任务已停止，本次未交付。")
+        if is_dxn and verify_source and not dxn.validate_paper_data_source(source):
+            raise ValueError("鼎信诺账套来源已变化，请重新读取。")
         excel_source.verify(subject)
         if snapshot.template_path and fields.file_digest(snapshot.template_path) != snapshot.template_digest:
             raise ValueError("模板在运行期间已变化，请重新核对。")
@@ -228,7 +288,8 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
         check()
         progress("逐户核对发生额，重算期初、发生额和期末借贷合计")
         task = pool.submit(generate_tb)
-        source.export_review(folder / "账表核对清单.html")
+        if not is_dxn:
+            source.export_review(folder / "账表核对清单.html")
         if snapshot.template_path:
             task.result()
             progress("核对用户模板并另存可填字段")
@@ -236,12 +297,12 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
                 _template(snapshot, folder, gaps)
             except (ValueError, OSError) as exc:
                 gaps.append(f"模板副本未完成：{exc}")
-        check()
+        check(verify_source=False)
         progress("按分录分布选择优先检查，定位原始凭证行")
         checks = _investigate(source, projects, rows, library, client, verify=check, progress=progress)
         if highlights is not None:
             highlights.append(checks[0])
-        check()
+        check(verify_source=False)
         count = 0
 
         def data_for(paper, accounts):
@@ -250,9 +311,12 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
                 task.result()
             count += 1
             progress(f"正在编制 {count}/{len(projects)} · {paper.name}")
-            check()
-            data = excel_source._paper_from_snapshot(source, subject, rows, [a.code for a in accounts],
-                                                     True, len(source.entries))
+            check(verify_source=False)
+            if is_dxn:
+                data = _dxn_slice(source, accounts)
+            else:
+                data = excel_source._paper_from_snapshot(source, subject, rows, [a.code for a in accounts],
+                                                         True, len(source.entries))
             if any(a.is_profit_loss and a.period_amount is None for a in accounts):
                 gaps.append(f"{paper.name}：无法独立核实本期损益，保留空缺。")
             return data
@@ -270,11 +334,13 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
             with ZipFile(path) as book:
                 if book.testzip() or "xl/workbook.xml" not in book.namelist():
                     raise ValueError(f"{path.name} 校验失败。")
+        fingerprints = source.source_fingerprint if is_dxn else source.fingerprints
         summary = [snapshot.subject_label, f"账面 TB 已核对，生成 {count} 册底稿草稿。",
                    "账面 TB 按一级科目净额列示，调整、审定及证据结论需独立复核。",
+                   "鼎信诺损益取自独立发生额，上年账面数未经审定。" if is_dxn else
                    "本期损益只在能识别整张结转损益凭证时计算，上期发生额未提供。",
                    f"账面 TB SHA-256  {digest}", "", "待核事项", *gaps, "", *checks, "",
-                   "来源文件", *(f"{Path(path).name}  {sha}" for path, _, _, sha in source.fingerprints)]
+                   "来源文件", *(f"{Path(path).name}  {sha}" for path, _, _, sha in fingerprints)]
         (folder / "交付说明.txt").write_text("\n".join(summary), encoding="utf-8-sig")
         check()
         folder.rename(destination)

@@ -43,6 +43,9 @@ class ChatNavigationTests(unittest.TestCase):
         track, fill = app.agent_progress_track, app.agent_progress_fill
         self.assertTrue(track.winfo_ismapped())
         self.assertAlmostEqual(fill.winfo_width(), track.winfo_width() / 3, delta=1)
+        agent_ui._live_status(app, "正在回读底稿 5/9")
+        app.update_idletasks()
+        self.assertAlmostEqual(fill.winfo_width(), track.winfo_width() * 5 / 9, delta=1)
         agent_ui._live_status(app, "正在回读底稿")
         app.update_idletasks()
         self.assertFalse(track.winfo_ismapped())
@@ -85,6 +88,27 @@ class ChatNavigationTests(unittest.TestCase):
         app.geometry("940x650")
         app.update()
         self.assertLess(holder.message.cget("text").count("\n"), narrow)
+
+    def test_dxn_trial_is_an_editable_draft(self):
+        app = self.app
+        agent_ui._refresh_shortcuts(app)
+        app.agent_shortcuts.winfo_children()[-1].invoke()
+        self.assertEqual(app.agent_input.get("1.0", "end-1c"),
+                         "读取鼎信诺账套，用DeepSeek试跑全套底稿，生成银行和往来询证函，负数客商重分类")
+        self.assertFalse(app.agent_chat.get("1.0", "end-1c"))
+
+    def test_scroll_cancels_pending_follow(self):
+        app = self.app
+        chat = app.agent_chat
+        agent_ui._append_message(app, "agent", "核查余额\n" * 80)
+        app.update()
+        app.follow_trial = True
+        agent_ui._append_message(app, "agent", "已完成")
+        chat.event_generate("<MouseWheel>", delta=120)
+        chat.yview_moveto(0)
+        app.update()
+        self.assertFalse(app.follow_trial)
+        self.assertEqual(chat.yview()[0], 0)
 
     def test_confirmation_suggestion_requires_send(self):
         app = self.app

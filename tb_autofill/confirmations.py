@@ -1,14 +1,16 @@
 """从同一已核对快照生成函证草稿与重分类建议，不写回账套。"""
 from collections import defaultdict
 from calendar import monthrange
+from dataclasses import replace
 from datetime import date
+import re
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from . import agent_tools, dxn, paper_sheets
-from .models import require_writable
+from . import agent_tools, dxn, excel_source, paper_sheets
+from .models import AuxiliaryBalanceRow, require_writable
 
 PAIRS = {"应收账款": "预收账款", "预收账款": "应收账款", "预付账款": "应付账款",
          "应付账款": "预付账款", "其他应收款": "其他应付款", "其他应付款": "其他应收款"}
@@ -25,16 +27,35 @@ def _party(item, bank):
     return f"{item.code} {item.name}" if "银行" in item.type_name else ""
 
 
-def _collect(data, roots):
+def _leaf_label(row, bank):
+    name = row.name.strip()
+    if row.level <= 1 or not name:
+        return ""
+    if bank:
+        return f"末级科目待核 · {row.code} {row.path or name}"
+    if re.fullmatch(r"[一-龥A-Za-z0-9（）()·]{2,}(?:有限公司|有限责任公司|分公司|合作社)", name) and not any(
+            token in name for token in ("暂估", "待查", "待核", "合计", "汇总", "多家", "其他单位")):
+        return f"末级科目待核 · {name}"
+    return ""
+
+
+def _collect(data, roots, allow_leaves):
     groups, missing = defaultdict(list), []
     matched = {(c["account_code"], c["type_code"]) for c in data.auxiliary_checks if c["status"] == "matched"}
+    configured = {c["account_code"] for c in data.auxiliary_checks}
     aux = defaultdict(list)
     for v in data.auxiliary:
         aux[v.account_code].append(v)
     ordered = sorted(data.rows, key=lambda row: row.code)
-    for pos, row in enumerate(ordered):
-        if pos + 1 < len(ordered) and ordered[pos+1].code.startswith(row.code):
-            continue
+    leaves = [row for pos, row in enumerate(ordered)
+              if pos + 1 == len(ordered) or not ordered[pos + 1].code.startswith(row.code)]
+    balanced = set()
+    for root in roots:
+        children = [r for r in leaves if r.code.startswith(root.code)]
+        if (all(r.ending is not None and r.direction == root.direction for r in children)
+                and sum(r.ending for r in children) == root.ending):
+            balanced.add(root.code)
+    for row in leaves:
         root = next(r for r in roots if row.code.startswith(r.code))
         bank = root.name == "银行存款"
         items = aux[row.code]
@@ -44,7 +65,15 @@ def _collect(data, roots):
             unresolved("缺少余额或自然方向")
             continue
         if not items:
-            unresolved("缺少账户或客商辅助核算，需核对末级名称")
+            name = _leaf_label(row, bank) if allow_leaves and row.code not in configured else ""
+            if not name:
+                unresolved("缺少账户或客商辅助核算，需核对末级名称")
+            elif root.code not in balanced:
+                unresolved("末级余额与一级科目未核平，需复核")
+            else:
+                groups[bank, name, root.name, row.direction].append(AuxiliaryBalanceRow(
+                    row.code, row.name, "leaf", "末级科目", row.code, row.path or row.name,
+                    row.direction, ending=row.ending))
             continue
         dimensions = {v.type_code for v in items if _party(v, bank)}
         if len(dimensions) != 1:
@@ -109,7 +138,7 @@ def _append(sheet, values):
     sheet.append(cells)
 
 
-def generate(snapshot, destination, kinds, *, current=lambda: True, progress=lambda s: None):
+def generate(snapshot, destination, kinds, *, data=None, current=lambda: True, progress=lambda s: None):
     from openpyxl import Workbook
     if not kinds or not set(kinds) <= {"bank", "trade", "reclass"} or not current():
         raise ValueError("任务或项目范围无效，请重新核对。")
@@ -119,9 +148,25 @@ def generate(snapshot, destination, kinds, *, current=lambda: True, progress=lam
     if not roots:
         raise ValueError("未找到对应的银行存款或往来科目，请核对一级名称。")
     codes = tuple(r.code for r in roots)
-    data = dxn.read_paper_data(subject, codes, snapshot.install_path, with_journal=False)
+    is_excel = isinstance(subject, excel_source.ExcelSubject)
+    if data is None:
+        data = dxn.read_paper_data(subject, codes, snapshot.install_path, with_journal=False)
+    else:
+        source = Path(subject.project_path).resolve()
+        if not is_excel and source.name.lower() != "data":
+            source /= "data"
+        if data.source_path and Path(data.source_path).resolve() != source:
+            raise ValueError("复用的取数来源与当前项目不一致，请重新读取。")
+        data = replace(data, codes=codes, rows=tuple(r for r in data.rows if r.code.startswith(codes)),
+                       auxiliary=tuple(v for v in data.auxiliary if v.account_code.startswith(codes)),
+                       auxiliary_checks=tuple(c for c in data.auxiliary_checks if c["account_code"].startswith(codes)),
+                       journal=None)
+        if any((v.subject_id and v.subject_id != subject.id) or (v.ledger_id and v.ledger_id != subject.ledger_id)
+               or (v.year and v.year != subject.year) or (v.month and v.month != subject.month)
+               for v in data.auxiliary):
+            raise ValueError("辅助明细的主体、账套或期间不一致，请重新读取。")
     agent_tools._validate_paper_data(snapshot, data, [r for r in snapshot.rows if r.code.startswith(codes)])
-    groups, missing = _collect(data, roots)
+    groups, missing = _collect(data, roots, allow_leaves=not is_excel)
     cutoff = date(subject.year, subject.month, monthrange(subject.year, subject.month)[1]).isoformat()
     dest = Path(destination).absolute()
     if dest.exists():

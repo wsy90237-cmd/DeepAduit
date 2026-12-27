@@ -40,7 +40,7 @@ SPECS = {
         ("银行账户清单", (("序号", 6, NUM), ("开户银行", 26, TEXT), ("银行账号", 24, TEXT),
                           ("账户性质", 14, TEXT), ("币种", 10, TEXT), ("期末余额", 16, MONEY),
                           ("对账单金额", 16, MONEY), ("差异", 14, MONEY), ("是否函证", 10, TEXT)),
-         "账户行名与账号取自科目余额表的下级科目名称，需与已开立银行账户清单核对；"
+         "账户行名与账号取自已核对的银行辅助明细或科目名称，需与已开立银行账户清单核对；"
          "对账单金额与差异待取得对账单后填列。", 12, "bank"),
         ("银行函证信息汇总表", (("序号", 6, NUM), ("开户银行", 26, TEXT), ("账号", 22, TEXT),
                                 ("函证金额", 16, MONEY), ("发函日期", 13, DATE),
@@ -194,11 +194,16 @@ def movement_rows(accounts):
     return output
 
 
-def facts(accounts, journal=None):
+def facts(accounts, journal=None, *, auxiliary=(), checks=()):
     """从一级科目判断账套里到底有什么，决定出哪些表、预填什么。"""
     codes = {str(getattr(row, "code", "") or "") for row in accounts}
     prefixes = {code[:4] for code in codes if len(code) >= 4}
     banks = []
+    matched = {(c["account_code"], c.get("type_code")) for c in checks if c.get("status") == "matched"}
+    details = {}
+    for item in auxiliary:
+        if "银行" in item.type_name and item.type_code != "excel":
+            details.setdefault(item.account_code, []).append(item)
     all_codes = [str(getattr(row, "code", "") or "") for row in accounts]
     for row in accounts:
         code = str(getattr(row, "code", "") or "")
@@ -207,12 +212,18 @@ def facts(accounts, journal=None):
         # 有下级时一级科目本身不再单独函证，避免与明细账户重复
         if any(other.startswith(code) and other != code for other in all_codes):
             continue
-        name = str(getattr(row, "name", "") or "")
-        match = re.search(r"\d{6,}", name)
-        number = match.group(0) if match else ""
-        bank = (name[:match.start()] if match else name).strip(" -_—（）()")
-        banks.append({"name": bank or name, "number": number, "account": name,
-                      "balance": getattr(row, "ending", None)})
+        items = details.get(code)
+        if items and (not all((code, item.type_code) in matched and item.direction == row.direction
+                              and item.ending is not None for item in items)
+                      or sum(item.ending for item in items) != row.ending):
+            continue
+        for line in items or (row,):
+            name = str(getattr(line, "name", "") or "")
+            match = re.search(r"\d{6,}", name)
+            number = match.group(0) if match else ""
+            bank = (name[:match.start()] if match else name).strip(" -_—（）()")
+            banks.append({"name": bank or name, "number": number, "account": name,
+                          "balance": getattr(line, "ending", None)})
     return {
         "cash": "1001" in prefixes,
         "bank": bool({"1002", "1009", "1012"} & prefixes),

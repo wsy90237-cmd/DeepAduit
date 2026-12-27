@@ -929,8 +929,9 @@ def _catalog(book, meta, index_no, entries):
 
 
 def _auxiliary_check_sheet(book, meta, *, index_no):
-    sheet = Sheet(book, "客商明细核对", (16, 25, 22, 20, 20, 18, 60))
-    row = sheet.header_block(meta, columns=7, title=f"{meta['name']}客商明细核对",
+    label = "账户明细核对" if meta["name"] == "货币资金" else "客商明细核对"
+    sheet = Sheet(book, label, (16, 25, 22, 20, 20, 18, 60))
+    row = sheet.header_block(meta, columns=7, title=f"{meta['name']}{label}",
                              index_no=f"{index_no}-KH", page=6)
     for column, text in enumerate(("科目编码", "科目名称", "核算维度", "期初差异", "期末差异", "核对状态", "范围与说明"), 1):
         sheet.cell(row, column, text, font=HEAD_FONT, align=CENTER, fill=HEAD_FILL)
@@ -947,7 +948,7 @@ def _auxiliary_check_sheet(book, meta, *, index_no):
     if not meta.get("auxiliary_checks"):
         row += 1
         sheet.merge(row, 1, 7, "未取得已明确选择的客商核算维度，客商明细与账龄不能由科目名称猜填。", height=32)
-    sheet.merge(row + 2, 1, 7, "同一科目只使用已确认的客户、供应商或往来单位维度。客商明细不与其科目汇总重复计数；"
+    sheet.merge(row + 2, 1, 7, "同一科目只使用一个已确认的核算维度。明细不与其科目汇总重复计数；"
                 "账龄、函证及交易真实性仍需独立证据。", font=SMALL_FONT, height=36)
     sheet.page_setup(7)
     return sheet
@@ -1058,7 +1059,7 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
         (f"{index_no}-0", f"{name}审计程序表", "审计程序", f"共 {len(procedures)} 条程序"),
         (f"{index_no}-15", f"{name}披露表", "披露表", "与审定数勾稽"),
     ]
-    sheet_state = paper_sheets.facts(rows, journal)
+    sheet_state = paper_sheets.facts(rows, journal, auxiliary=auxiliary, checks=meta['auxiliary_checks'])
     sheet_state.update(primary_accounts=grouped, rows=rows, report_total=total["period"] if is_pl else total["ending"], is_pl=is_pl,
                        auxiliary=auxiliary, presentation_direction=direction)
     leaves = [line for lines in leaves_by_account.values() for line in lines]
@@ -1086,7 +1087,8 @@ def build(path, *, paper, subject_label, rows, resolve, prepared_by="", reviewed
     has_auxiliary_check = not is_pl and (bool(meta["auxiliary_checks"] or auxiliary) or (paper_data is not None and
                           ("应收" in name or "应付账款" in name or "其他应付款" in name or "预付款" in name or "预收" in name)))
     if has_auxiliary_check:
-        entries.append((f"{index_no}-KH", f"{name}客商明细核对", "客商明细核对", "按已选客商维度核对，不叠加多个维度"))
+        label = "账户明细核对" if name == "货币资金" else "客商明细核对"
+        entries.append((f"{index_no}-KH", f"{name}{label}", label, "按已选核算维度核对，不叠加多个维度"))
     if evidence_rows:
         entries.append((f"{index_no}-ZJ", "证据核对与风险", "证据核对与风险", "逐项核对来源与后续程序"))
     _metadata_sheet(book, meta, index_no)

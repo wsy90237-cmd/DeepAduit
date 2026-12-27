@@ -125,7 +125,12 @@ def build(app):
     app.agent_avatar_photo = _avatar_photo(app)
     app.agent_avatar_canvas = None
     app.agent_turn_avatar = None
+    app.agent_scroll_idle = None
+
     def read_history(_event=None):
+        if app.agent_scroll_idle is not None:
+            app.after_cancel(app.agent_scroll_idle)
+            app.agent_scroll_idle = None
         app.follow_trial = False
 
     def scroll_chat(*args):
@@ -136,8 +141,11 @@ def build(app):
         app.agent_chat.bind(event, read_history, add="+")
     scroll = ttk.Scrollbar(chat, orient="vertical", command=scroll_chat)
     scroll.grid(row=0, column=1, sticky="ns")
-    latest = ttk.Button(chat, text="回到最新 ↓", style="Quiet.TButton",
-                        command=lambda: app.agent_chat.see("end"))
+    def resume_follow():
+        app.follow_trial = True
+        _scroll_latest(app)
+
+    latest = ttk.Button(chat, text="回到最新 ↓", style="Quiet.TButton", command=resume_follow)
 
     def sync_scroll(first, last):
         scroll.set(first, last)
@@ -746,10 +754,22 @@ def _align_bubble(app, spacer, holder):
     spacer.configure(width=max(1, width))
 
 
+def _scroll_latest(app):
+    # 合并同一批进度与回复，等内嵌控件排版后再滚动。用户翻阅时可取消。
+    if getattr(app, "agent_scroll_idle", None) is not None:
+        return
+
+    def scroll():
+        app.agent_scroll_idle = None
+        app.agent_chat.yview_moveto(1)
+
+    app.agent_scroll_idle = app.after_idle(scroll)
+
+
 def _append_message(app, role, text):
     if not hasattr(app, "agent_chat"):
         return
-    follow = role == "me" or app.agent_chat.yview()[1] == 1
+    follow = role == "me" or app.agent_chat.yview()[1] == 1 or getattr(app, "follow_trial", False)
     _hide_welcome(app)
     _remove_actions(app)
     app.agent_chat.configure(state="normal")
@@ -787,8 +807,7 @@ def _append_message(app, role, text):
         _insert_prose(app, str(text).strip(), role)
     app.agent_chat.configure(state="disabled")
     if follow:
-        app.agent_chat.see("end")
-        app.after_idle(lambda: app.agent_chat.yview_moveto(1))
+        _scroll_latest(app)
 
 
 def _show_delivery(app, count, *, folder=None):
@@ -803,13 +822,14 @@ def _show_delivery(app, count, *, folder=None):
         except OSError as exc:
             messagebox.showerror("无法打开", str(exc), parent=app)
 
-    button = ttk.Button(chat, text=f"查看 {count} 个文件", style="Quiet.TButton",
+    button = ttk.Button(chat, text=f"打开文件夹 · {count} 个文件" if folder else f"查看 {count} 个文件",
+                        style="Quiet.TButton",
                         command=lambda: open_result(folder) if folder else app.agent_arrange(show_details=True))
     chat.configure(state="normal")
     start = chat.index("end-1c")
     chat.window_create(start, window=button)
     if folder:
-        for name, title in (("生成清单.xlsx", "复核函证和重分类"), ("交付说明.txt", "查看抽查依据"), ("账面TB.xlsx", "打开 TB")):
+        for name, title in (("生成清单.xlsx", "生成清单"), ("交付说明.txt", "抽查依据"), ("账面TB.xlsx", "账面 TB")):
             path = folder / name
             if path.is_file():
                 link = ttk.Button(chat, text=title, style="Quiet.TButton", command=lambda p=path: open_result(p))
@@ -818,8 +838,7 @@ def _show_delivery(app, count, *, folder=None):
     chat.tag_add("delivery", start, "end-1c")
     chat.configure(state="disabled")
     if follow:
-        chat.see("end")
-        app.after_idle(lambda: chat.yview_moveto(1))
+        _scroll_latest(app)
 
 
 def _remove_actions(app):
@@ -843,8 +862,7 @@ def ledger_actions(app):
     chat.insert("end", "\n", "gap")
     chat.configure(state="disabled")
     if follow:
-        chat.see("end")
-        app.after_idle(lambda: chat.yview_moveto(1))
+        _scroll_latest(app)
 
 
 def _ledger_buttons(app, bar):
@@ -899,6 +917,9 @@ def _refresh_shortcuts(app):
                      icon="folder").pack(side="left", padx=5)
         theme.Action(bar, "试跑底稿", lambda: suggest(app, "读取桌面上的余额表和序时簿，试跑全套底稿"),
                      icon="notes").pack(side="left", padx=5)
+        theme.Action(bar, "鼎信诺试跑", lambda: suggest(
+            app, "读取鼎信诺账套，用DeepSeek试跑全套底稿，生成银行和往来询证函，负数客商重分类"),
+            icon="folder").pack(side="left", padx=5)
     app.agent_shortcut_state = state
     for button in bar.pack_slaves():
         button.pack_forget()
@@ -930,19 +951,19 @@ def _live_status(app, text=""):
         return
     follow = isinstance(getattr(app, 'agent_chat', None), tk.Text) and app.agent_chat.yview()[1] == 1
     label.configure(text=text)
-    match = re.search(r"(?:正在编制|正在生成|正在写入)[^\d\n]{0,20}(\d{1,8})/(\d{1,8})(?![\d/])", text)
+    match = re.search(r"正在(?:编制|生成|写入|回读|核对|复核)[^\d\n]{0,20}(\d{1,8})/(\d{1,8})(?![\d/])", text)
     if match and 0 < int(match[1]) <= int(match[2]):
         app.agent_progress_track.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(5, 0))
         app.agent_progress_fill.place(relwidth=int(match[1]) / int(match[2]), relheight=1)
     else:
         app.agent_progress_track.grid_remove()
-    if follow:
-        app.after_idle(lambda: app.agent_chat.yview_moveto(1))
     if app.agent_spin_timer is None:
         label.master.grid()
         app.agent_spin_started = time.monotonic()
         app.agent_elapsed_seconds = None
         _spin_activity(app)
+    if follow:
+        _scroll_latest(app)
 
 
 def suggest(app, text):
@@ -1170,6 +1191,76 @@ def _annual_trial(app, source, choices, *, client=None, origin="本地建议"):
     app._async("正在复核两份原表…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
 
 
+def _dxn_trial(app, subject, install, kinds, *, only_letters=False, local=False, expected=None):
+    from . import audit_job, dxn, ledger_chat
+    if not only_letters and subject.month != 12:
+        return ledger_chat._error(app, "年度底稿需要 12 月账套，请指定年度和 12 月。")
+    revision = app._context_revision
+    client = None
+    if not local and not only_letters and app.store and app.store.has_key and app.store.data.get("ai_enabled"):
+        try:
+            candidate = ai.DeepSeekClient.from_store(app.store)
+            if candidate.base_url.rstrip("/") in {"https://api.deepseek.com", "https://api.deepseek.com/v1"}:
+                client = candidate
+        except (ai.AIError, settings.SettingsError):
+            pass
+
+    def approved(reply):
+        if reply not in {"智能核查并生成", "本地生成"} or app._context_revision != revision:
+            return ledger_chat._say(app, "本次未启动，请重新确认项目。")
+        chosen = client if reply == "智能核查并生成" else None
+        app.trial_snapshot = None
+        app.follow_trial = True
+        highlights = []
+
+        def work():
+            if subject not in dxn.list_subjects(subject.project_path):
+                raise ValueError("项目底稿已变化，请重新选择账套。")
+            data = dxn.read_paper_data(subject, None, install, with_journal=not only_letters)
+            if not data.rows or not dxn.validate_paper_data_source(data):
+                raise ValueError("科目缺失或来源已变化，请重新读取。")
+            if expected is not None:
+                agent_tools._validate_paper_data(None, data, expected)
+            selected = dataclasses.replace(subject, ledger_id=subject.ledger_id or data.rows[0].ledger_id)
+            snapshot = agent_module.ProjectSnapshot(selected, data.rows, selected.label, "", "元",
+                ("opening", "ending"), None, (), tuple(audit_index.bundled()), install_path=install,
+                app_revision=revision, ledger_digest=ledger_digest(data.rows))
+            result = None
+            if not only_letters:
+                folder = agent_tools.fallback_output_dir(snapshot) / datetime.now().strftime("鼎信诺草稿-%Y%m%d-%H%M%S-%f")
+                result = audit_job.run_dxn(snapshot, folder, data, client=chosen, highlights=highlights,
+                    current=lambda: app._context_revision == revision,
+                    progress=lambda message: app._post(lambda: _live_status(app, message)))
+            return snapshot, data, result
+
+        def done(value):
+            snapshot, data, result = value
+            if revision != app._context_revision:
+                return ledger_chat._error(app, "项目已切换，请重新核对。")
+            app.trial_snapshot = snapshot
+            if result:
+                dest, count, pending = result
+                app._audit("annual_trial", papers=count, gaps=len(pending))
+                app.agent_state_var.set("底稿已生成 · 待复核")
+                ledger_chat._say(app, f"**{snapshot.subject.name} · {snapshot.subject.year} 年度**\n账面 TB 已核平，生成 **{count} 册底稿**。"
+                    f"读取 {len(data.rows)} 个科目、{len(data.auxiliary)} 条辅助明细、{len(data.journal or ())} 条分录。\n"
+                    + "\n".join(highlights) + (f"\n**另有 {len(pending)} 项待核**\n" if pending else "")
+                    + "\n".join(f"- {p}" for p in pending[:3]))
+                _show_delivery(app, len(list(dest.iterdir())), folder=dest)
+            if kinds:
+                _generate_letters(app, kinds, snapshot, data=data)
+        app._async("正在校验鼎信诺副本与辅助明细…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
+
+    if not client:
+        if not local and not only_letters:
+            ledger_chat._say(app, "DeepSeek 官方连接不可用，本次仅执行本地核查。")
+        return approved("本地生成")
+    note = (f"{subject.label} · 仅在副本生成草稿，不改账、不发函。\n"
+            f"由 {client.base_url} · {client.model} 选择优先核查项目。"
+            + _CHECK_SCOPE + "客户名、金额、凭证原文留在本机。")
+    ledger_chat._ask(app, note, ["智能核查并生成", "本地生成"], approved)
+
+
 def _annual_job(app, *, authorized=False, approved_client=None, letters=None):
     from . import audit_job, excel_source, ledger_chat
     subject = app.loaded_subject
@@ -1255,7 +1346,7 @@ def _letter_request(text):
     return kinds
 
 
-def _generate_letters(app, kinds, snapshot=None):
+def _generate_letters(app, kinds, snapshot=None, *, data=None):
     from . import confirmations, ledger_chat
     if snapshot is None:
         trial = getattr(app, "trial_snapshot", None)
@@ -1269,16 +1360,17 @@ def _generate_letters(app, kinds, snapshot=None):
             return ledger_chat._say(app, "先导入账套，或说「读取桌面余额表和序时簿，本地试跑全套底稿并生成银行和往来询证函」。")
         snapshot = trial or _snapshot(app)
     dest = agent_tools.fallback_output_dir(snapshot) / datetime.now().strftime("函证与重分类-%Y%m%d-%H%M%S-%f")
-    ledger_chat._say(app, f"我会按 **{snapshot.subject_label}** 的明细生成本地草稿，不发函、不改账。")
+    if data is None:
+        ledger_chat._say(app, f"我会按 **{snapshot.subject_label}** 的明细生成本地草稿，不发函、不改账。")
     def work():
-        return confirmations.generate(snapshot, dest, kinds,
+        return confirmations.generate(snapshot, dest, kinds, **({"data": data} if data is not None else {}),
             current=lambda: app._context_revision == snapshot.app_revision,
             progress=lambda message: app._post(lambda: _live_status(app, message)))
 
     def done(result):
         folder, count, pending = result
         app._audit("confirmation_drafts", count=count, pending=len(pending))
-        ledger_chat._say(app, f"**已完成本地核对**。请先查看《生成清单》的来源明细和待核页。\n"
+        ledger_chat._say(app, f"**已完成本地核对**，草稿已保存，未发函、未改账。\n"
                          + "\n".join(f"- {p}" for p in pending[:4]))
         _show_delivery(app, len(list(folder.iterdir())), folder=folder)
     app._async("正在复核明细与余额…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
@@ -1312,6 +1404,8 @@ def _send(app):
     if getattr(app, "ledger_pending", None) and text in {"继续", "继续匹配", "接着来"}:
         return ledger_chat.resume(app)
     kinds = _letter_request(text)
+    if "鼎信诺" in text and (kinds or _annual_request(text)):
+        return ledger_chat.start(app, *agent_paths.split_paths(text))
     if kinds and not _annual_request(text):
         clean, paths, outputs = agent_paths.split_paths(text)
         if paths or "桌面" in clean or outputs:
@@ -1326,6 +1420,11 @@ def _send(app):
     if _annual_request(text):
         clean, paths, outputs = agent_paths.split_paths(text)
         if not paths and not outputs and "桌面" not in clean and "鼎信诺" not in clean:
+            from .models import Subject
+            from .excel_source import ExcelSubject
+            if isinstance(app.loaded_subject, Subject) and not isinstance(app.loaded_subject, ExcelSubject):
+                return _dxn_trial(app, app.loaded_subject, app.install_var.get().strip(), kinds,
+                                  local=_local_only(clean), expected=tuple(app.rows))
             if "试跑" in clean:
                 return ledger_chat._say(app, "请在试跑指令里指定桌面，或附上余额表和序时簿的完整路径。")
             return _annual_job(app, letters=kinds)
@@ -1741,7 +1840,7 @@ def _refresh_send_preview(app, subject):
         label = "核对发送范围后运行"
         description = (f"{store.data.get('base_url') or settings.DEFAULT_BASE_URL} · "
                        f"{store.data.get('model') or ai.DEFAULT_MODEL}\n"
-                       "确认后发送待核科目编码、通用特征与候选名。" + _CHECK_SCOPE)
+                       + ("客户名、金额和凭证原文留在本机。" if "鼎信诺" in draft else "确认后发送待核科目编码、通用特征与候选名。") + _CHECK_SCOPE)
     elif (getattr(app, "local_question", False)
             or getattr(app, "ledger_pending", None) and draft in {"继续", "继续匹配", "接着来"}
             or _annual_request(draft)

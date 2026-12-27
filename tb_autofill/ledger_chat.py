@@ -285,6 +285,11 @@ def start(app, text, paths, outputs):
                 subject = choices[index][0]
                 # Windows 短路径与展开路径可能不同，沿用此次发现该主体的项目键。
                 project = next(path for path, items in projects.items() if subject in items)
+                if app.annual_requested:
+                    if template:
+                        return _error(app, "请先单独匹配模板，再生成底稿。")
+                    return agent_ui._dxn_trial(app, subject, install, app.annual_letters,
+                                               only_letters=app.letters_only, local=app.annual_local)
                 agent_ui._live_status(app, "正在读取副本…")
 
                 def loaded(rows):
@@ -307,7 +312,10 @@ def start(app, text, paths, outputs):
             _choose(app, "要读取哪个账套？可以回复序号、公司名或期间。",
                     [f"{s.label} · {s.project_path}" for s, _ in choices], read)
 
-        app._async("正在查找账套…", lambda: find_subjects(text, folder, install, known), found,
+        query = text
+        if app.annual_requested:
+            query = re.split(r"[，,。；;]|(?:并|然后)?(?:用DeepSeek|本地|试跑|生成|制作|编制)", text, maxsplit=1, flags=re.I)[0]
+        app._async("正在查找账套…", lambda: find_subjects(query, folder, install, known), found,
                    on_error=lambda exc: _error(app, exc))
 
     if app.scan is not None and not app.annual_trial:

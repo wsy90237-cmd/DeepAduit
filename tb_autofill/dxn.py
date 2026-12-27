@@ -25,6 +25,7 @@ _JOURNAL_TABLE = "c_cwpz"
 _JOURNAL_COLUMNS = "kjmonth,jzsj,pzzl,pzbh,bh,sm,kmbh,jffse,dffse,dfkmbh,dfkmmc"
 _CODE = re.compile(r"^\d{1,20}$")
 JOURNAL_LIMIT = 2000
+ANNUAL_JOURNAL_LIMIT = 100_000
 _PROFIT_LOSS_NAMES = {
     "主营业务收入", "产品销售收入", "其他业务收入", "其他收益", "营业收入",
     "主营业务成本", "产品销售成本", "其他业务成本", "其他业务支出", "营业成本",
@@ -50,6 +51,10 @@ def discover_installations() -> list[Path]:
         candidates.append(Path(os.environ["DXN_SERVICE_DIR"]))
     if os.name == "nt":
         import winreg
+        for key in ("ProgramFiles", "ProgramFiles(x86)"):
+            if os.environ.get(key):
+                for version in (Path(os.environ[key]) / "Dinkum").glob("sj*"):
+                    candidates.extend((version / "person", version))
         for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
             for branch in (r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
                            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"):
@@ -433,17 +438,18 @@ class DxnLedgerDB:
         from dataclasses import replace
         return _aggregate(rows, replace(subject, ledger_id=ledger_id))
 
-    def journal(self, subject: Subject, code: str, limit: int = JOURNAL_LIMIT) -> list[JournalRow]:
+    def journal(self, subject: Subject, code: str | None, limit: int = JOURNAL_LIMIT) -> list[JournalRow]:
         """按科目编码前缀取序时账（凭证分录）；一级科目返回其全部下级分录。
 
         只读副本，不改原库；分录金额取自 jffse / dffse 原值，不做方向翻转。
         """
         if _data_dir(subject.project_path) != self.data:
             raise ValueError("不能在同一数据库会话混用不同项目")
-        code = _journal_code(code)
+        annual = code is None
+        code = "" if annual else _journal_code(code)
         if not subject.id.isdigit() or not 1900 <= subject.year <= 2200 or not 1 <= subject.month <= 12:
             raise ValueError("主体编号、年度或月份不合法")
-        limit = max(1, min(int(limit), JOURNAL_LIMIT))
+        limit = ANNUAL_JOURNAL_LIMIT if annual else max(1, min(int(limit), JOURNAL_LIMIT))
         ledger_id = subject.ledger_id
         if ledger_id and not ledger_id.isdigit():
             raise ValueError("账套编号不合法")
@@ -480,8 +486,10 @@ class DxnLedgerDB:
     def paper_data(self, subject: Subject, codes, *, with_journal=True) -> PaperData:
         """报表项目的总账、月份、客商和凭证共用一次一致副本。"""
         from dataclasses import replace
-        wanted = tuple(dict.fromkeys(_journal_code(code) for code in codes))
         all_rows = self.read(subject)
+        full_year = codes is None
+        wanted = (tuple(row.code for row in all_rows if row.level == 1) if full_year
+                  else tuple(dict.fromkeys(_journal_code(code) for code in codes)))
         roots = [row for row in all_rows if row.code in wanted]
         if not wanted or len(roots) != len(wanted):
             raise ValueError("报表项目必须明确绑定当前账套的科目")
@@ -499,14 +507,14 @@ class DxnLedgerDB:
                 if parent is None or row not in components:
                     raise ValueError("二级科目必须是经共享总根核对并确认归属的备抵类别")
         subject = replace(subject, ledger_id=roots[0].ledger_id)
-        rows = tuple(row for row in all_rows if any(row == root or
+        rows = tuple(all_rows) if full_year else tuple(row for row in all_rows if any(row == root or
                      (row.code.startswith(root.code) and root.path and row.path.startswith(root.path + "/"))
                      for root in roots))
-        condition = " OR ".join("kmbh LIKE %s" for _ in wanted)
+        condition = "kmbh LIKE %s" if full_year else " OR ".join("kmbh LIKE %s" for _ in wanted)
         parameters = (int(subject.id), int(subject.ledger_id))
-        patterns = tuple(code + "%" for code in wanted)
+        patterns = ("%",) if full_year else tuple(code + "%" for code in wanted)
         # 上年需同时取得祖先，才能验证类别与层级归属，而非仅按末级编码对数。
-        previous_roots = tuple(dict.fromkeys(next((parent.code for parent in all_rows
+        previous_roots = ("",) if full_year else tuple(dict.fromkeys(next((parent.code for parent in all_rows
                                if parent.level == 1 and parent.path and
                                (root == parent or (root.code.startswith(parent.code)
                                 and root.path.startswith(parent.path + "/")))), root.code) for root in roots))
@@ -543,7 +551,9 @@ class DxnLedgerDB:
             warnings.append("未取得支持格式的客商核算配置和余额，客商明细待补。")
         journal = None
         overlapping_codes = any(left != right and left.startswith(right) for left in wanted for right in wanted)
-        if with_journal and overlapping_codes:
+        if full_year and with_journal and _JOURNAL_TABLE in self.tables:
+            journal = self.journal(subject, None)
+        elif with_journal and overlapping_codes:
             warnings.append("所选科目的编码前缀存在重叠，序时账范围待明确，未重复归集。")
         elif with_journal and _JOURNAL_TABLE in self.tables:
             parts = [self.journal(subject, code) for code in wanted]
@@ -631,9 +641,11 @@ def _aggregate(rows: list[dict], subject: Subject) -> list[LedgerRow]:
                                 monthly_amounts=monthly,
                                 period_source="c_kmyek.fse（独立账面发生额）" if occurrence is not None else ""))
     from dataclasses import replace
+    by_code = {row.code: row for row in output}
     for index, row in enumerate(output):
-        parents = sorted((p for p in output if row.code.startswith(p.code) and len(p.code) < len(row.code)
-                          and p.level < row.level), key=lambda p: p.level)
+        parents = sorted((p for end in range(1, len(row.code))
+                          if (p := by_code.get(row.code[:end])) and p.level < row.level),
+                         key=lambda p: p.level)
         root_name = re.sub(r"\s+", "", parents[0].name if parents else row.name)
         output[index] = replace(row, path="/".join([p.name for p in parents] + [row.name]),
                                 is_profit_loss=row.code.startswith("6") or root_name in _PROFIT_LOSS_NAMES)
@@ -679,18 +691,30 @@ def _paper_occurrences(rows, previous, annual, subject):
 
 
 def _auxiliary_balances(records, configs, rows, subject):
-    """只取明确选中的客商维度，科目和核算项目的汇总层不得重复相加。"""
+    """按科目取唯一明确维度，收入优先客商，缺少客商时才取业务类别。"""
     accounts = {row.code: row for row in rows}
     records_by_account = {}
     for record in records:
         records_by_account.setdefault(str(record.get("kmbh") or "").strip(), []).append(record)
-    chosen = {}
+    chosen, categories = {}, {}
     for item in configs:
         code = str(item.get("kmbh") or "").strip()
         label = str(item.get("hsxmlxmc") or "").strip()
-        if str(item.get("xz") or "").strip() == "1" and any(
-                token in label for token in ("客户", "供应商", "客商", "往来单位")):
-            chosen.setdefault(code, set()).add((str(item.get("hsxmlxbh") or "").strip(), label))
+        if str(item.get("xz") or "").strip() != "1" or code not in accounts:
+            continue
+        account = accounts[code]
+        root = (account.path or account.name).split("/")[0]
+        dimension = (str(item.get("hsxmlxbh") or "").strip(), label)
+        if root == "银行存款":
+            if label in {"银行账户", "银行账号", "银行存款账户", "银行存款账号"}:
+                chosen.setdefault(code, set()).add(dimension)
+        elif any(token in label for token in ("客户", "供应商", "客商", "往来单位")):
+            chosen.setdefault(code, set()).add(dimension)
+        elif account.is_profit_loss and "收入" in root and label in {
+                "收入类别", "收入类型", "业务类型", "业务类别", "产品", "产品类别", "服务项目"}:
+            categories.setdefault(code, set()).add(dimension)
+    for code, dimensions in categories.items():
+        chosen.setdefault(code, dimensions)
     selected, checks = [], []
     for code, dimensions in sorted(chosen.items()):
         account = accounts.get(code)
@@ -783,6 +807,10 @@ def _auxiliary_balances(records, configs, rows, subject):
         elif None not in gaps and not incomplete:
             check.update(status="matched", note="客商明细期初、期末合计与一级科目账面数一致")
         checks.append(check)
+    for check in checks:
+        account = accounts[check["account_code"]]
+        if (account.path or account.name).split("/")[0] == "银行存款" or account.code in categories:
+            check["note"] = check["note"].replace("客商", "辅助核算")
     return tuple(selected), tuple(checks)
 
 
