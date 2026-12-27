@@ -62,6 +62,52 @@ class ConfirmationTests(unittest.TestCase):
             cf.generate(self.snapshot, self.dest, {"reclass"})
         self.assertFalse(list(self.dest.parent.iterdir()))
 
+    def test_party_alert_links_without_changing_balances(self):
+        alert = dict(parties=["甲", "乙"], kind="客商不符", date="2024-02-01",
+                     voucher="收-3", evidence="摘要冲突", next_step="复核回单")
+        cf.generate(self.snapshot, self.dest, {"trade", "reclass"}, party_alerts=[alert])
+        wb = load_workbook(self.dest / "生成清单.xlsx")
+        self.addCleanup(wb.close)
+        rows = list(wb["往来风险复核"].values)[1:]
+        self.assertEqual(len(rows), 2)
+        for name, filename, index, *_ in rows:
+            self.assertTrue((self.dest / filename).is_file())
+            self.assertEqual(wb["重分类建议"][f"A{index}"].value, name)
+
+    def test_bank_number_preserves_leading_zeroes(self):
+        from dataclasses import replace
+        data = cf.dxn.read_paper_data(None, ("1002",))
+        items = [replace(data.auxiliary[0], name="银行账号:甲银行 00000998 / 项目:一", ending=Decimal(6)),
+                 replace(data.auxiliary[0], name="银行账号:甲银行 00000998 / 项目:二", ending=Decimal(6))]
+        facts = cf.paper_sheets.facts(data.rows, auxiliary=items, checks=data.auxiliary_checks)
+        self.assertEqual(facts["bank_accounts"], [dict(name="甲银行", account="甲银行 00000998",
+                                                     number="00000998", balance=12)])
+        other = LedgerRow("1012", "其他货币资金", ending=Decimal(12))
+        self.assertFalse(cf.paper_sheets.facts([other])["bank_accounts"])
+
     def test_reclassification_only(self):
         cf.generate(self.snapshot, self.dest, {"reclass"})
         self.assertFalse(list(self.dest.glob("*.docx")))
+
+    def test_valid_zip_with_wrong_direction_is_not_delivered(self):
+        write = cf._letter
+
+        def swapped(path, subject, cutoff, name, bank, balances):
+            write(path, subject, cutoff, name, bank,
+                  [(a, "贷" if d == "借" else "借", v) for a, d, v in balances])
+
+        with patch.object(cf, "_letter", swapped), self.assertRaisesRegex(ValueError, "正文"):
+            cf.generate(self.snapshot, self.dest, {"trade"})
+        self.assertFalse(self.dest.exists())
+
+    def test_wrong_reclassification_is_not_delivered(self):
+        append = cf._append
+
+        def wrong_amount(sheet, values):
+            if sheet.title == "重分类建议" and isinstance(values[5], Decimal):
+                values[5] += 1
+            append(sheet, values)
+
+        with patch.object(cf, "_append", wrong_amount), self.assertRaisesRegex(ValueError, "重分类建议"):
+            cf.generate(self.snapshot, self.dest, {"reclass"})
+        self.assertFalse(self.dest.exists())

@@ -52,7 +52,7 @@ class AnnualJobTests(unittest.TestCase):
 
     def test_profit_requires_clear_closing_voucher(self):
         source = self.source
-        source.names["4103"] = "本年利润"
+        source.names.update({"4103": "本年利润", "6001": "主营业务收入"})
         values = (Decimal(0),) * 4 + (Decimal(10),) * 4 + (Decimal(0),) * 2
         source.accounts = {"6001": ("主营业务收入", values)}
         original = source.entries[0]
@@ -60,6 +60,10 @@ class AnnualJobTests(unittest.TestCase):
         closing = replace(line, code="4103", debit=Decimal(0), credit=Decimal(10))
         source.entries = (line, closing)
         self.assertEqual(source._occurrences(source.suggestions()), {"6001": 10})
+        sale = replace(line, summary="销售", voucher="记-2", credit=Decimal(10), debit=Decimal(0))
+        source.entries += (sale,)
+        subject, rows = source.confirm(source.suggestions())
+        self.assertEqual(rows[0].monthly_amounts, (10,) + (0,) * 11)
         source.entries = (line, replace(closing, summary="待核实"))
         self.assertEqual(source._occurrences(source.suggestions()), {})
 

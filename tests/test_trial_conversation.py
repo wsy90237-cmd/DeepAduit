@@ -10,6 +10,16 @@ from tb_autofill.models import JournalRow, JournalRows, PaperData, Subject
 
 
 class TrialConversationTests(unittest.TestCase):
+    def test_excel_trial_surfaces_clues_and_keeps_long_notes_in_details(self):
+        pending = ["名称待核" * 80, "3 条待核线索，详见《异常线索.html》。"]
+        summary = ["先看 · 记-03", "模型复核中断"]
+        reply, details = agent_ui._excel_trial_reply("合成企业", 14, pending, summary)
+        self.assertIn("3 条待核线索", reply)
+        self.assertIn("记-03", reply)
+        self.assertIn("模型未完成", reply)
+        self.assertNotIn(pending[0], reply)
+        self.assertIn(pending[0], "\n".join(details))
+
     def test_warnings_stay_in_view_and_all_items_are_available(self):
         snapshot = SimpleNamespace(subject=Subject("1", "合成公司", 2025, 12, ""))
         data = PaperData(journal=JournalRows(complete=False))

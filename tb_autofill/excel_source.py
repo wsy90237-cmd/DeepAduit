@@ -106,7 +106,11 @@ def _sheet(blob):
             for number, cells in enumerate(book.worksheets[0].rows, 1):
                 if any(cell.data_type in ("f", "e", "b") for cell in cells):
                     raise ValueError(f"第 {number} 行存在公式、错误或布尔值，请导出纯数值金额和文本。")
-                rows.append(tuple(cell.value for cell in cells))
+                # 流式导出的 xlsx 可能省略行末空单元格，按表头补齐。
+                values = tuple(cell.value for cell in cells)
+                if rows and len(values) < len(rows[0]):
+                    values += (None,) * (len(rows[0]) - len(values))
+                rows.append(values)
             return rows
         finally:
             book.close()
@@ -331,7 +335,7 @@ class Preview:
         verify(subject)
         return subject, self.ledger(subject)
 
-    def _occurrences(self, choices):
+    def _occurrences(self, choices, monthly=None):
         """只剔除明确、完整的本年利润结转凭证，再按末级逐户核对。"""
         if not self.entries or self.names.get("4103") != "本年利润":
             return {}
@@ -342,6 +346,13 @@ class Preview:
         blocked = set()
         for lines in vouchers.values():
             if not any(item.code == "4103" for item in lines):
+                if monthly is not None:
+                    for item in lines:
+                        choice = choices.get(item.code[:4])
+                        if choice and choice[2] and item.code in self.accounts:
+                            amount = (item.debit - item.credit) * (1 if choice[1] == "借" else -1)
+                            for parent in _parents(item.code):
+                                monthly[parent][item.month - 1] += amount
                 continue
             others = [item for item in lines if item.code != "4103"]
             if not all(item.summary == "结转损益" for item in lines) or not all(
@@ -367,7 +378,8 @@ class Preview:
 
     def ledger(self, subject):
         choices = json.loads(subject.root_settings)
-        occurrences = self._occurrences(choices)
+        monthly = defaultdict(lambda: [Decimal(0)] * 12)
+        occurrences = self._occurrences(choices, monthly)
         totals = defaultdict(list)
         for code, (_, values) in self.accounts.items():
             for parent in _parents(code):
@@ -381,7 +393,9 @@ class Preview:
             rows.append(LedgerRow(code, path[-1], "/".join(path), direction, sign * opening,
                                   sign * ending, debit, credit, len(path), subject.id, subject.year,
                                   12, is_profit_loss=profit, ledger_id=subject.ledger_id,
-                                  period_amount=occurrences.get(code)))
+                                  period_amount=occurrences.get(code),
+                                  monthly_amounts=tuple(monthly[code]) if code in occurrences
+                                  and sum(monthly[code]) == occurrences[code] else (None,) * 12))
         return rows
 
 

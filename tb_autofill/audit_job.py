@@ -1,6 +1,7 @@
 """从同一企业账表快照交付账面 TB、底稿和未决事项。"""
 from dataclasses import replace
 from datetime import datetime
+from decimal import Decimal
 from concurrent.futures import ThreadPoolExecutor
 import json
 import re
@@ -9,6 +10,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from . import ai, sampling, agent_tools, audit_index, dxn, dxn_paper, excel_source, fields, matching, paper_pack, trial_balance, workbook
+from . import voucher_review
 from .models import JournalRows, PaperData, ledger_digest, require_writable
 
 
@@ -204,7 +206,7 @@ def _investigate(source, projects, rows, library, client, *, verify=lambda: None
 
 
 def run(snapshot, destination, *, progress=lambda text: None, current=lambda: True, provisional=False, client=None,
-        highlights=None):
+        highlights=None, review_items=None):
     subject, rows = snapshot.subject, snapshot.rows
     if not isinstance(subject, excel_source.ExcelSubject) or not subject.source_path:
         raise ValueError("请同时提供全年科目余额表和凭证序时簿。")
@@ -225,7 +227,7 @@ def run(snapshot, destination, *, progress=lambda text: None, current=lambda: Tr
             gaps.insert(0, "请核对名称、方向和类别：" + "、".join(
                 f"{code} {choices[code][0]}（{choices[code][1]}）" for code in pending) + "。")
         gaps.append("试跑按建议名称和方向汇总，尚未经人工确认。")
-    return _deliver(snapshot, destination, source, projects, gaps, library, progress, current, provisional, client, highlights)
+    return _deliver(snapshot, destination, source, projects, gaps, library, progress, current, provisional, client, highlights, review_items)
 
 
 def _voucher_gaps(journal):
@@ -247,7 +249,7 @@ def _voucher_gaps(journal):
 
 
 def run_dxn(snapshot, destination, data, *, client=None, progress=lambda text: None, current=lambda: True,
-            highlights=None):
+            highlights=None, review_items=None):
     """年度任务复用已读取的一致副本，不逐册重启数据库。"""
     subject, rows = snapshot.subject, snapshot.rows
     if isinstance(subject, excel_source.ExcelSubject) or subject.month != 12:
@@ -276,10 +278,10 @@ def run_dxn(snapshot, destination, data, *, client=None, progress=lambda text: N
         missing = sum(line.code not in codes for line in data.journal)
         if missing:
             gaps.append(f"序时账中有 {missing} 条分录未匹配科目，未纳入抽样。")
-    return _deliver(snapshot, destination, data, projects, gaps, library, progress, current, False, client, highlights)
+    return _deliver(snapshot, destination, data, projects, gaps, library, progress, current, False, client, highlights, review_items)
 
 
-def _deliver(snapshot, destination, source, projects, gaps, library, progress, current, provisional, client, highlights):
+def _deliver(snapshot, destination, source, projects, gaps, library, progress, current, provisional, client, highlights, review_items):
     subject, rows = snapshot.subject, snapshot.rows
     is_dxn = isinstance(source, PaperData)
     destination = Path(destination).absolute()
@@ -318,10 +320,32 @@ def _deliver(snapshot, destination, source, projects, gaps, library, progress, c
             except (ValueError, OSError) as exc:
                 gaps.append(f"模板副本未完成：{exc}")
         check(verify_source=False)
+        progress("正在检查凭证序号、整张重复、归属期间和往来客商")
+        review, findings = voucher_review.export(folder, source, rows, subject.year)
+        if findings:
+            gaps.insert(0, review)
+            if review_items is not None:
+                review_items.extend(findings)
+        check(verify_source=False)
         progress("按分录分布选择优先检查，定位原始凭证行")
         checks = _investigate(source, projects, rows, library, client, verify=check, progress=progress)
+        if not findings:
+            checks.append(review)
         if highlights is not None:
             highlights.append(checks[0])
+            if not findings:
+                highlights.append(review)
+            # 同类只展示一笔，缺号或漏月的定位凭证金额不代表缺失金额。
+            def priority(item):
+                if "missing_month" in item or "missing_numbers" in item:
+                    return Decimal(0)
+                return sum(abs(Decimal(line["debit"])) for line in item["entries"])
+
+            leading = {}
+            for item in sorted(findings, key=priority, reverse=True):
+                leading.setdefault(item["kind"], item)
+            for item in list(leading.values())[:2]:
+                highlights.append(f"先看 · {item['kind']} · {item['date']} {item['voucher']} · {item['evidence']}")
         check(verify_source=False)
         count = 0
 

@@ -194,6 +194,12 @@ def movement_rows(accounts):
     return output
 
 
+def excel_bank_label(item):
+    labels = [part.strip() for part in item.name.split(" / ")
+              if re.fullmatch(r"银行(?:账户|账号)[:：]\s*\S.*", part.strip())]
+    return labels[0] if len(labels) == 1 else ""
+
+
 def facts(accounts, journal=None, *, auxiliary=(), checks=()):
     """从一级科目判断账套里到底有什么，决定出哪些表、预填什么。"""
     codes = {str(getattr(row, "code", "") or "") for row in accounts}
@@ -202,7 +208,8 @@ def facts(accounts, journal=None, *, auxiliary=(), checks=()):
     matched = {(c["account_code"], c.get("type_code")) for c in checks if c.get("status") == "matched"}
     details = {}
     for item in auxiliary:
-        if "银行" in item.type_name and item.type_code != "excel":
+        if ("银行" in item.type_name and item.type_code != "excel") or (
+                item.type_code == "excel" and excel_bank_label(item)):
             details.setdefault(item.account_code, []).append(item)
     all_codes = [str(getattr(row, "code", "") or "") for row in accounts]
     for row in accounts:
@@ -213,20 +220,31 @@ def facts(accounts, journal=None, *, auxiliary=(), checks=()):
         if any(other.startswith(code) and other != code for other in all_codes):
             continue
         items = details.get(code)
+        # 其他货币资金仍进账项明细，只有明确的银行辅助才进账户清单。
+        if not code.startswith("1002") and not items:
+            continue
         if items and (not all((code, item.type_code) in matched and item.direction == row.direction
                               and item.ending is not None for item in items)
                       or sum(item.ending for item in items) != row.ending):
             continue
-        for line in items or (row,):
-            name = str(getattr(line, "name", "") or "")
-            match = re.search(r"\d{6,}", name)
+        if items and all(item.type_code == "excel" for item in items):
+            balances = {}
+            for item in items:
+                name = re.split("[:：]", excel_bank_label(item), maxsplit=1)[1].strip()
+                balances[name] = balances.get(name, 0) + item.ending
+            bank_rows = balances.items()
+        else:
+            bank_rows = ((line.name, getattr(line, "ending", None)) for line in items or (row,))
+        for name, balance in bank_rows:
+            matches = list(re.finditer(r"\d{6,}", name))
+            match = matches[0] if len(matches) == 1 else None
             number = match.group(0) if match else ""
             bank = (name[:match.start()] if match else name).strip(" -_—（）()")
             banks.append({"name": bank or name, "number": number, "account": name,
-                          "balance": getattr(line, "ending", None)})
+                          "balance": balance})
     return {
         "cash": "1001" in prefixes,
-        "bank": bool({"1002", "1009", "1012"} & prefixes),
+        "bank": "1002" in prefixes or bool(banks),
         "any_cash": bool({"1001", "1002", "1009", "1012"} & prefixes),
         "bank_accounts": banks,
         "journal": journal or [],

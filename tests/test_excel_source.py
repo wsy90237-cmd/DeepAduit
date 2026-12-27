@@ -51,6 +51,15 @@ class ExcelSourceTests(unittest.TestCase):
             save_sheet(path, rows)
         return excel_source.preview(*self.paths)
 
+    def test_streamed_missing_trailing_credit(self):
+        for path, rows in zip(self.paths, (self.balance, self.journal)):
+            book = Workbook(write_only=True)
+            sheet = book.create_sheet()
+            for row in rows:
+                sheet.append(row)
+            book.save(path)
+        self.assertEqual(len(excel_source.preview(*self.paths).entries), 24)
+
     def test_full_flow_preserves_direction_and_excludes_auxiliary_from_totals(self):
         source = self.preview()
         subject, rows = source.confirm(source.suggestions())

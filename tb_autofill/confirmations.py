@@ -23,9 +23,7 @@ def _party(item, bank):
             return f"{item.code} {party}"
         return party
     if item.type_code == "excel":
-        accounts = [part.strip() for part in item.name.split(" / ")
-                    if re.fullmatch(r"银行(?:账户|账号)[:：]\s*\S.*", part.strip())]
-        return accounts[0] if len(accounts) == 1 else ""
+        return paper_sheets.excel_bank_label(item)
     return f"{item.code} {item.name}" if "银行" in item.type_name else ""
 
 
@@ -159,7 +157,78 @@ def _append(sheet, values):
     sheet.append(cells)
 
 
-def generate(snapshot, destination, kinds, *, data=None, current=lambda: True, progress=lambda s: None):
+def _verify_saved(folder, groups, kinds, subject, cutoff):
+    """从辅助余额重算，逐行核对磁盘上的清单、分录和 Word 正文。"""
+    from openpyxl import load_workbook
+    from xml.etree import ElementTree
+
+    expected, adjustments = defaultdict(list), []
+    for (bank, name, account, side), items in sorted(groups.items()):
+        amount = sum(v.ending for v in items)
+        if ("bank" if bank else "trade") in kinds:
+            expected[bank, name].append((account, side, amount))
+        if not bank and "reclass" in kinds and amount < 0:
+            pair = (account, PAIRS[account])
+            adjustments.append((name, account, amount, *(pair if side == "借" else pair[::-1]),
+                                abs(amount), subject.name, cutoff))
+    if len(list(folder.glob("*.docx"))) != len(expected):
+        raise ValueError("询证函数量与来源不一致。")
+    index = []
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    for i, ((bank, name), entries) in enumerate(expected.items(), 1):
+        title = "银行询证函" if bank else "往来询证函"
+        filename = f"{i:04d} {title}草稿.docx"
+        with ZipFile(folder / filename) as archive:
+            body = ElementTree.fromstring(archive.read("word/document.xml")).find(ns + "body")
+        paragraphs = ["".join(p.itertext()) for p in body.findall(ns + "p")]
+        rows = [tuple("".join(c.itertext()) for c in row.findall(ns + "tc"))
+                for row in body.iter(ns + "tr")]
+        label = ("银行及账户线索" if bank else "客商档案") + "　" + name
+        balances = []
+        for account, side, amount in entries:
+            index.append((filename, name, account, side, amount, subject.name, cutoff, "待复核，未发送"))
+            debit = (side == "借") == (amount >= 0)
+            balances.append((account, "借" if debit else "贷", f"{abs(amount):,.2f}"))
+        if (paragraphs[:3] != [title, "核对草稿  /  未发出  /  账面口径待复核", label]
+                or not any(p.startswith(f"因 {subject.name} 财务报表审计需要，请核对截至 {cutoff} ") for p in paragraphs)
+                or rows[1:] != balances):
+            raise ValueError(f"{filename} 正文与来源不一致。")
+
+    book = load_workbook(folder / "生成清单.xlsx", read_only=True)
+    try:
+        for sheet, wanted in [("函证清单", index), ("重分类建议", adjustments)]:
+            if sheet == "重分类建议" and "reclass" not in kinds:
+                continue
+            actual = []
+            for row in book[sheet].iter_rows(min_row=2, values_only=True):
+                if sheet == "重分类建议":
+                    row = row[:6] + row[7:]
+                actual.append(tuple(Decimal(str(v)) if isinstance(v, float) else v for v in row))
+            if actual != wanted:
+                raise ValueError(f"{sheet} 与来源不一致。")
+    finally:
+        book.close()
+
+
+def _link_alerts(book, alerts):
+    letters, rows = {}, defaultdict(list)
+    for filename, name, *_ in list(book["函证清单"].values)[1:]:
+        letters[name] = filename
+    if "重分类建议" in book:
+        for i, (name, *_) in enumerate(list(book["重分类建议"].values)[1:], 2):
+            rows[name].append(str(i))
+    sheet = book.create_sheet("往来风险复核")
+    _append(sheet, ["待核客商", "关联函件", "重分类建议行号", "线索", "日期", "凭证", "依据", "发函或调整前"])
+    for item in alerts:
+        for name in item["parties"]:
+            # 鼎信诺按档案编码区分同名单位，同名时全部列出待核，不合并余额。
+            matches = sorted(k for k in letters.keys() | rows.keys() if k == name or k.endswith(" " + name))
+            for key in matches or [name]:
+                _append(sheet, [key, letters.get(key, "未关联"), "、".join(rows[key]) or "未关联",
+                                item["kind"], item["date"], item["voucher"], item["evidence"], item["next_step"]])
+
+
+def generate(snapshot, destination, kinds, *, data=None, party_alerts=(), current=lambda: True, progress=lambda s: None):
     from openpyxl import Workbook
     if not kinds or not set(kinds) <= {"bank", "trade", "reclass"} or not current():
         raise ValueError("任务或项目范围无效，请重新核对。")
@@ -259,6 +328,9 @@ def generate(snapshot, destination, kinds, *, data=None, current=lambda: True, p
                                f"最大一笔为 {largest_name}，{largest:,.2f} 元。未调整账面数。")
             else:
                 pending.append("已核平且可识别的客商中没有反向余额，未调整账面数。")
+        if party_alerts and {"trade", "reclass"} & set(kinds):
+            _link_alerts(book, party_alerts)
+            pending.append(f"{len(party_alerts)} 条凭证线索涉及往来，请先看生成清单的「往来风险复核」页。")
         for sheet in book:
             sheet.freeze_panes = "B2"
             sheet.auto_filter.ref = sheet.dimensions
@@ -270,6 +342,8 @@ def generate(snapshot, destination, kinds, *, data=None, current=lambda: True, p
             with ZipFile(path) as archive:
                 if archive.testzip():
                     raise ValueError("草稿校验失败。")
+        progress("正在逐份回读函证和清单，核对余额、方向及重分类")
+        _verify_saved(folder, groups, kinds, subject, cutoff)
         if not dxn.validate_paper_data_source(data) or not current():
             raise ValueError("项目或来源已变化，请重新复核。")
         folder.rename(dest)

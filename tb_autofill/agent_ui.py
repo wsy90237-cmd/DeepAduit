@@ -566,7 +566,6 @@ def _run_reexport(app, context, jobs):
         return
     app.agent_running = True
     app._set_busy(True, "正在重新导出底稿…")
-    app.agent_start_btn.configure(state="disabled")
     _sync_reexport(app)
     app.agent_state_var.set(f"正在重新导出 {len(jobs)} 册底稿…")
     _live_status(app, "正在导出…")
@@ -829,7 +828,8 @@ def _show_delivery(app, count, *, folder=None, details=()):
     start = chat.index("end-1c")
     chat.window_create(start, window=button)
     if folder:
-        for name, title in (("生成清单.xlsx", "生成清单"), ("00 底稿总目录与待补资料.xlsx", "底稿总目录"),
+        for name, title in (("异常线索.html", "异常线索"), ("生成清单.xlsx", "生成清单"),
+                            ("00 底稿总目录与待补资料.xlsx", "底稿总目录"),
                             ("交付说明.txt", "抽查依据"), ("账面TB.xlsx", "账面 TB")):
             path = folder / name
             if path.is_file():
@@ -967,6 +967,8 @@ def _live_status(app, text=""):
         if app.agent_spin_timer is not None:
             app.after_cancel(app.agent_spin_timer)
             app.agent_spin_timer = None
+            if not app.local_question:
+                app.agent_input_hint.configure(text=app.agent_idle_hint)
         label.master.grid_remove()
         return
     follow = isinstance(getattr(app, 'agent_chat', None), tk.Text) and app.agent_chat.yview()[1] == 1
@@ -979,6 +981,9 @@ def _live_status(app, text=""):
         app.agent_progress_track.grid_remove()
     if app.agent_spin_timer is None:
         label.master.grid()
+        app.agent_idle_hint = app.agent_input_hint.cget("text")
+        if not app.local_question:
+            app.agent_input_hint.configure(text="随时问我「做到哪了？」")
         app.agent_spin_started = time.monotonic()
         app.agent_elapsed_seconds = None
         _spin_activity(app)
@@ -1137,11 +1142,106 @@ def _remember_chat_turn(app, user, assistant, key=""):
         del turns[:-agent_module.MAX_CHAT_TURNS]
 
 
-def _social_reply(text):
+def _current_review(app):
+    review = getattr(app, "last_paper_review", None)
+    if (review and not app.busy and not app.agent_running and not app.agent_prompt_active
+            and not app.ledger_pending and app.delivery_revision == app._context_revision
+            and app.agent_state_var.get().endswith("待复核")):
+        return review
+
+
+def _status_reply(app):
+    if getattr(app, "agent_prompt_active", None):
+        return "我在等你确认上面的问题。慢慢看，选好了我再往下做。"
+    if getattr(app, "agent_spin_timer", None) is not None:
+        step = app.agent_live.cget("text").rstrip("…。")
+        seconds = int(time.monotonic() - app.agent_spin_started)
+        elapsed = f"{seconds // 60} 分 {seconds % 60} 秒" if seconds >= 60 else f"{seconds} 秒"
+        if match := re.fullmatch(r"正在编制 (\d+)/(\d+) · (.+)", step):
+            return f"我正在做 **{match[3]}** 这册底稿，已经做到第 {match[1]} 册了，一共 {match[2]} 册。"
+        if match := re.fullmatch(r"正在生成(银行|往来)询证函 (\d+)/(\d+)", step):
+            return f"我在写{match[1]}询证函草稿。总共 {match[3]} 份函，现在写到第 {match[2]} 份，暂时不会发出去。"
+        if step.startswith("正在"):
+            return f"我{step}。这轮已经跑了 {elapsed}。"
+        return f"这轮已经跑了 {elapsed}。现在这一步是「{step}」。"
+    if app.agent_running or app.busy:
+        return "我还在处理上一件事，暂时没有新的进度。"
+    if getattr(app, "ledger_pending", None):
+        return "刚才的匹配暂停了。你说「继续」，我就接着上次的问题往下做。"
+    state = app.agent_state_var.get()
+    if state == "等待核对":
+        return "上一件事没跑完。我把原因留在上面了，等你核对后再继续。"
+    if state.endswith("待复核"):
+        if getattr(app, "delivery_revision", None) != app._context_revision:
+            return "项目已变化。上次的草稿还在原来的文件夹里，要继续核对得先重读账表。"
+        review = _current_review(app)
+        if review and (hit := re.search(r"(\d+) 册底稿草稿 · ([\d,]+ 条待核线索)", state)):
+            tip = ("发函前，建议先问我「哪些客商挂错了？」" if any(f["kind"] == "客商不符" for f in review[2])
+                   else "想先看重点的话，问我「查出什么了？」就行。")
+            return f"我刚把 **{hit[1]} 册底稿** 核了一遍，整理出 **{hit[2]}**。{tip}"
+        return f"刚整理好 **{state}**。可以从上面的文件入口逐项看。"
+    if state.startswith(("执行中断", "来源已变化", "受阻", "已停止")):
+        return f"刚才的任务{state}。请先看上面的记录。"
+    if getattr(app, "agent_result", None):
+        return f"上一项任务{state}。你可以接着问我，或点「任务与文件」看这次的记录。"
+    if app.loaded_subject and app.rows:
+        subject = app.loaded_subject
+        return (f"我在等你挑个起点。现在打开的是 **{subject.name}**，"
+                f"{subject.year} 年 {subject.month} 月的余额表有 {len(app.rows):,} 行。"
+                "想先看往来的话，问我「应收账款期末余额是多少？」就行。")
+    return ("我在呢，还没开始查账。要是账表都在桌面上，跟我说"
+            "「读取桌面余额表和序时簿，试跑全套底稿」就行。我会先看两张表能不能对上。")
+
+
+_REVIEW_QUERY = re.compile(r"(?:你)?(?:刚才|这次|这轮)?(?:查出(?:来)?(?:什么|啥)了?|"
+                           r"有(?:没有)?(?:什么|啥)?(?:问题|异常|发现|线索)|结果(?:呢|怎么样)|"
+                           r"先看哪(?:里|个|一项|儿)|从哪[里儿]?看起)[啊呀呢]?[。！!？?～~]*")
+
+_DETAIL_QUERY = re.compile(
+    r"(?:帮我|给我|那)?(?:看看|说说|列出|查查|查一下|有哪些|哪些|哪几笔|有没有|有没有漏掉的)?"
+    r"(?P<topic>客商|客户|供应商|挂错客商|重复入账|重复记账|跨期|漏账|错科目|设备购置)"
+    r"(?:挂错了?|记错了?|的凭证|的有哪些|有哪些|是哪几笔|呢|了吗|了)?[。？?]*")
+
+
+def _detail_reply(items, topic):
+    kinds = {"漏账": ("按月业务缺口", "凭证断号"), "跨期": ("疑似跨期",),
+             "重复入账": ("疑似重复入账",), "重复记账": ("疑似重复入账",),
+             "错科目": ("科目使用异常", "设备购置计入费用"), "设备购置": ("设备购置计入费用",)}
+    selected = [f for f in items if f["kind"] in kinds.get(topic, ("客商不符",))]
+    if not selected:
+        return "这轮没筛出这类线索。账外遗漏还需要拿合同、流水或单据来对。"
+    reply = [f"我找到了 **{len(selected)} 条线索**，还需要核实。"]
+    for item in selected[:6]:
+        ref = "参考相邻凭证 " if "missing_month" in item else ""
+        reply.append(f"- {ref}{item['date']} {item['voucher']} · {item['evidence']}")
+    if len(selected) > 6:
+        reply.append(f"另外 {len(selected)-6} 条见下方「异常线索」。")
+    reply.extend(dict.fromkeys(f["next_step"] for f in selected))
+    return "\n".join(reply)
+
+
+def _social_reply(app, text):
     phrase = text.strip().rstrip("。！!？?～~，,").strip().casefold()
+    if (match := _DETAIL_QUERY.fullmatch(text)) and (review := _current_review(app)):
+        return _detail_reply(review[2], match["topic"])
+    if _REVIEW_QUERY.fullmatch(text):
+        review = _current_review(app)
+        if review:
+            return review[1]
+        if app.agent_running or app.busy or getattr(app, "agent_prompt_active", None):
+            return _status_reply(app)
+        if not app.loaded_subject:
+            return "我还没有能复核的结果。把余额表和序时簿拖进来，我可以帮你逐张看凭证。"
+    if re.fullmatch(r"(?:请问|嗨|你好|嘿)?[，,]?(?:你)?(?:现在|这会儿|目前|刚才)?(?:正?在)?"
+                    r"(?:干[嘛吗啥]|[忙做]啥|[忙做干]什么|忙(?:不忙|吗)|[做查跑]到哪[里儿]?了?|"
+                    r"进度(?:怎么样|如何|到哪了)?|好了吗|好了没|[忙做查跑]完了吗|"
+                    r"还在吗|在吗|卡住了吗|还要多久|下一步)[呀啊呢嘛]?", re.sub(r"\s+", "", phrase)):
+        return _status_reply(app)
     if re.fullmatch(r"(?:请问\s*)?你(?:是\s*(?:谁|什么)|叫什么)(?:[呀啊呢吗])?", phrase):
         return f"我是 **{brand.AGENT_NAME}**，你的审计助手。"
     if re.fullmatch(r"你好[呀啊哇]?|您好|你好呀\s*attesta|嗨|哈[喽啰]|hi|hello|早上好|下午好|晚上好", phrase):
+        if getattr(app, "busy", False) or app.agent_running or getattr(app, "agent_prompt_active", None):
+            return "我在呢。" + _status_reply(app)
         return "你好。今天想先核对哪一项？"
     if re.fullmatch(r"(?:请问)?你(?:这个|的)?(?:能力怎么样|有什么能力|能做什么|会什么|可以做什么|能干什么|能帮我做什么)[呀呢啊]?", phrase):
         return ("我能在本机读取鼎信诺账套或 Excel，核对余额表和序时簿，自动匹配报表项目。\n"
@@ -1168,6 +1268,18 @@ _CHECK_SCOPE = ("按报表索引发送分录总数、12 月及负数条数，返
                 "最多检查 5 项，每项最多 3 条，含复核最多 6 轮。")
 
 
+def _paper_status(app, snapshot, count, pending, folder, highlights, review_items=()):
+    app.delivery_revision = snapshot.app_revision
+    focus = _trial_focus(pending, highlights)
+    app.last_paper_review = (folder, f"**{snapshot.subject_label}**\n" + "\n".join(focus)
+                             + "\n线索需要核对原始单据才能定性。", review_items) if focus else None
+    status = f"{snapshot.subject_label} · {count} 册底稿草稿"
+    if focus and (hit := re.search(r"[\d,]+ 条待核线索", focus[0])):
+        status += f" · {hit.group()}"
+    app.agent_state_var.set(status + "，待复核")
+    return status
+
+
 def _annual_trial(app, source, choices, *, client=None, origin="本地建议"):
     """独立试跑不激活账套，不继承已打开项目的模板、签名或模型授权。"""
     from . import audit_job, ledger_chat
@@ -1177,7 +1289,7 @@ def _annual_trial(app, source, choices, *, client=None, origin="本地建议"):
     app._audit("annual_trial_started", model=bool(client), matching=origin)
     ledger_chat._say(app, f"两张表的发生额已核对。我会按{origin}的结果试算，在本机检查 {len(source.entries)} 条分录，"
                      "把需要你判断的地方集中列出。")
-    summary = []
+    summary, review_items = [], []
     app.trial_snapshot = None
     app.follow_trial = True
 
@@ -1189,7 +1301,7 @@ def _annual_trial(app, source, choices, *, client=None, origin="本地建议"):
         if only_letters:
             return snapshot, None
         folder = agent_tools.fallback_output_dir(snapshot) / datetime.now().strftime("待复核试跑-%Y%m%d-%H%M%S")
-        result = audit_job.run(snapshot, folder, provisional=True, client=client, highlights=summary,
+        result = audit_job.run(snapshot, folder, provisional=True, client=client, highlights=summary, review_items=review_items,
             current=lambda: app._context_revision == revision,
             progress=lambda message: app._post(lambda: _live_status(app, message)))
         return snapshot, result
@@ -1200,15 +1312,34 @@ def _annual_trial(app, source, choices, *, client=None, origin="本地建议"):
             return _generate_letters(app, app.annual_letters, app.trial_snapshot)
         dest, count, pending = delivery
         app._audit("annual_trial", papers=count, gaps=len(pending))
-        app.agent_state_var.set("试跑完成 · 待复核")
-        ledger_chat._say(app, f"**{label}**，账面 TB 已核平，已回读 **{count} 册底稿**。\n\n"
-                         + "\n".join(summary) + "\n\n**请你判断**\n" + "\n".join(f"- {p}" for p in pending)
-                         + "\n\n这是试算草稿。当前账套、调整和审定数都没有改动。")
-        _show_delivery(app, len(list(dest.iterdir())), folder=dest)
+        status = _paper_status(app, app.trial_snapshot, count, pending, dest, summary, review_items)
+        reply, details = _excel_trial_reply(label, count, pending, summary)
+        ledger_chat._say(app, reply)
+        _show_delivery(app, len(list(dest.iterdir())), folder=dest, details=details)
         if getattr(app, "annual_letters", None):
-            _generate_letters(app, app.annual_letters, app.trial_snapshot)
+            _generate_letters(app, app.annual_letters, app.trial_snapshot, review_items=review_items, paper_status=status)
 
     app._async("正在复核两份原表…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
+
+
+def _trial_focus(pending, highlights):
+    focus = [p for p in pending if "异常线索.html" in p]
+    focus.extend(p for p in highlights if "异常线索.html" in p or p.startswith("先看 · "))
+    if not focus and pending:
+        focus.append(pending[0])
+    return [f"- {p[:120]}{'…' if len(p) > 120 else ''}" for p in focus[:3]]
+
+
+def _excel_trial_reply(label, count, pending, highlights):
+    lines = [f"**{label}**，账面 TB 已核平，已回读 **{count} 册底稿**。"]
+    lines.extend(_trial_focus(pending, highlights))
+    if any(word in item for item in highlights for word in ("中断", "不可用", "未完成", "未调用", "未给出")):
+        lines.append("模型未完成全部核查，请展开核查过程查看本地执行情况。")
+    if any("异常线索.html" not in p for p in pending):
+        lines.append("其他待核事项见下方「展开核查过程」。")
+    lines.append("这是试算草稿。当前账套、调整和审定数都没有改动。")
+    details = [*highlights, *(f"• {p}" for p in pending)]
+    return "\n".join(lines), details
 
 
 def _trial_reply(snapshot, data, count, pending, highlights):
@@ -1220,7 +1351,7 @@ def _trial_reply(snapshot, data, count, pending, highlights):
     elif data.journal is not None and not data.journal.complete and not any("已截断" in p for p in pending[:2]):
         lines.append(f"**分录未读全**，只在已读的 {len(data.journal):,} 条中抽查。")
     if pending:
-        lines.append(f"有 **{len(pending)} 项待核**，建议先看以下内容。")
+        lines.append("建议先看以下内容。")
         lines.extend(f"- {item}" for item in pending[:2])
     elif data.journal and data.journal.complete:
         red = sum((line.debit or 0) < 0 or (line.credit or 0) < 0 for line in data.journal)
@@ -1234,7 +1365,7 @@ def _trial_reply(snapshot, data, count, pending, highlights):
                f"{len(data.journal or ()):,} 条分录。"]
     details.extend(item.replace(" · ", "\n") for item in highlights)
     if len(pending) > 2:
-        details.append(f"其他 {len(pending) - 2} 项待核")
+        details.append("其他待核事项")
         details.extend(f"• {item}" for item in pending[2:])
     return "\n".join(lines), details
 
@@ -1259,7 +1390,7 @@ def _dxn_trial(app, subject, install, kinds, *, only_letters=False, local=False,
         chosen = client if reply == "智能核查并生成" else None
         app.trial_snapshot = None
         app.follow_trial = True
-        highlights = []
+        highlights, review_items = [], []
 
         def work():
             if subject not in dxn.list_subjects(subject.project_path):
@@ -1278,7 +1409,7 @@ def _dxn_trial(app, subject, install, kinds, *, only_letters=False, local=False,
             result = None
             if not only_letters:
                 folder = agent_tools.fallback_output_dir(snapshot) / datetime.now().strftime("鼎信诺草稿-%Y%m%d-%H%M%S-%f")
-                result = audit_job.run_dxn(snapshot, folder, data, client=chosen, highlights=highlights,
+                result = audit_job.run_dxn(snapshot, folder, data, client=chosen, highlights=highlights, review_items=review_items,
                     current=lambda: app._context_revision == revision,
                     progress=lambda message: app._post(lambda: _live_status(app, message)))
             return snapshot, data, result
@@ -1291,12 +1422,12 @@ def _dxn_trial(app, subject, install, kinds, *, only_letters=False, local=False,
             if result:
                 dest, count, pending = result
                 app._audit("annual_trial", papers=count, gaps=len(pending))
-                app.agent_state_var.set("底稿已生成 · 待复核")
+                status = _paper_status(app, snapshot, count, pending, dest, highlights, review_items)
                 reply, details = _trial_reply(snapshot, data, count, pending, highlights)
                 ledger_chat._say(app, reply)
                 _show_delivery(app, len(list(dest.iterdir())), folder=dest, details=details)
             if kinds:
-                _generate_letters(app, kinds, snapshot, data=data)
+                _generate_letters(app, kinds, snapshot, data=data, review_items=review_items, paper_status=status if result else "")
         app._async("正在校验鼎信诺副本与辅助明细…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
 
     if not client:
@@ -1340,23 +1471,26 @@ def _annual_job(app, *, authorized=False, approved_client=None, letters=None):
                  "" + _CHECK_SCOPE + "金额和凭证原文留在本机。")
         options.insert(0, "智能核查并生成")
 
+    highlights, review_items = [], []
+
     def done(result):
         dest, count, pending = result
         items = app.agent_project_artifacts.setdefault(subject, {})
         for path in sorted(dest.iterdir()):
             kind = {"账面TB.xlsx": "tb", "交付说明.txt": "交付说明", "账表核对清单.html": "核对清单",
+                    "异常线索.html": "异常线索", "异常线索.json": "线索明细",
                     "模板复核.csv": "tb_pending", "00 底稿总目录与待补资料.xlsx": "总目录"}.get(path.name, "workpaper")
             items[str(path)] = dict(path=str(path), name=path.name, kind=kind)
         _show_artifacts(app)
         app.agent_artifacts.selection_set(str(dest / "交付说明.txt"))
         _live_status(app)
-        app.agent_state_var.set("草稿已生成 · 待复核")
+        status = _paper_status(app, snapshot, count, pending, dest, highlights, review_items)
         app._audit("annual_drafts", papers=count, gaps=len(pending))
         _append_message(app, "agent", f"已核对账面 TB，生成 **{count} 册底稿草稿**。"
                         "优先核查的凭证行见交付说明。\n" + "\n".join(pending[:5]) + f"\n{dest}")
         _show_delivery(app, len(list(dest.iterdir())))
         if letters:
-            _generate_letters(app, letters, snapshot)
+            _generate_letters(app, letters, snapshot, review_items=review_items, paper_status=status)
 
     def approved(reply):
         if reply not in options:
@@ -1366,7 +1500,7 @@ def _annual_job(app, *, authorized=False, approved_client=None, letters=None):
         chosen = client if reply == "智能核查并生成" else None
         app._audit("annual_drafts_approved", papers=len(projects), model=bool(chosen))
         def work():
-            return audit_job.run(snapshot, folder, client=chosen,
+            return audit_job.run(snapshot, folder, client=chosen, highlights=highlights, review_items=review_items,
                 current=lambda: app._context_revision == snapshot.app_revision and app.loaded_subject == subject,
                 progress=lambda message: app._post(lambda: _live_status(app, message)))
         app._async("核对账表并编制年度草稿…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
@@ -1394,7 +1528,7 @@ def _letter_request(text):
     return kinds
 
 
-def _generate_letters(app, kinds, snapshot=None, *, data=None):
+def _generate_letters(app, kinds, snapshot=None, *, data=None, review_items=(), paper_status=""):
     from . import confirmations, ledger_chat
     if snapshot is None:
         trial = getattr(app, "trial_snapshot", None)
@@ -1411,7 +1545,8 @@ def _generate_letters(app, kinds, snapshot=None, *, data=None):
     if data is None:
         ledger_chat._say(app, f"我会按 **{snapshot.subject_label}** 的明细生成本地草稿，不发函、不改账。")
     def work():
-        return confirmations.generate(snapshot, dest, kinds, **({"data": data} if data is not None else {}),
+        return confirmations.generate(snapshot, dest, kinds, data=data,
+            party_alerts=[f for f in review_items if f["parties"]],
             current=lambda: app._context_revision == snapshot.app_revision,
             progress=lambda message: app._post(lambda: _live_status(app, message)))
 
@@ -1422,6 +1557,10 @@ def _generate_letters(app, kinds, snapshot=None, *, data=None):
         title = "函证草稿" if letters else "重分类建议"
         if letters and "reclass" in kinds:
             title += "与重分类建议"
+        app.delivery_revision = snapshot.app_revision
+        if not paper_status:
+            app.last_paper_review = None
+        app.agent_state_var.set(f"{paper_status or snapshot.subject_label} · {title}，待复核")
         items = [p.replace("，收函信息及范围待核。", "。") for p in pending]
         ledger_chat._say(app, f"**{title}**\n" + "\n".join(f"- {p}" for p in items)
                          + ("\n尚未发函。请先核对收函信息和范围。" if letters else ""))
@@ -1430,17 +1569,25 @@ def _generate_letters(app, kinds, snapshot=None, *, data=None):
 
 
 def _send(app):
-    if app.agent_running or app.busy:
-        return
     text = app.agent_input.get("1.0", "end").strip()
     if not text:
         return
     respond = getattr(app, "agent_question_submit", None)
-    summary = _social_reply(text)
-    if getattr(app, "local_question", False) and summary:
+    summary = _social_reply(app, text)
+    if summary:
         app.agent_input.delete("1.0", "end")
         _append_message(app, "me", text)
         _append_message(app, "agent", summary)
+        if (_REVIEW_QUERY.fullmatch(text) or _DETAIL_QUERY.fullmatch(text)) and (review := _current_review(app)):
+            try:
+                count = len(list(review[0].iterdir()))
+            except OSError:
+                _append_message(app, "warning", "上次的草稿目录已无法访问。")
+            else:
+                _show_delivery(app, count, folder=review[0])
+        return
+    if app.agent_running or app.busy:
+        _append_message(app, "agent", "先让我做完手头这件事。新任务还留在输入框里，稍后再发就行。")
         return
     if respond is not None:
         app.agent_input.delete("1.0", "end")
@@ -1450,9 +1597,6 @@ def _send(app):
         return
     _append_message(app, "me", text)
     app.agent_input.delete("1.0", "end")
-    if summary:
-        _append_message(app, "agent", summary)
-        return
     from . import ledger_chat
     if getattr(app, "ledger_pending", None) and text in {"继续", "继续匹配", "接着来"}:
         return ledger_chat.resume(app)
@@ -1841,6 +1985,7 @@ def _clear(app):
         return
     _dismiss_prompt(app)
     app.trial_snapshot = None
+    app.last_paper_review = None
     app.follow_trial = False
     app.ledger_pending = None
     _remove_actions(app)
@@ -1904,7 +2049,7 @@ def _refresh_send_preview(app, subject):
             or subject and ledger_chat.balance_query(draft)
             or ledger_chat.request(draft, bool(subject and getattr(app, "rows", None)))):
         label, description = "本地处理", "只在本机查找账套和匹配模板，路径及回复不会发送给模型。"
-    elif _social_reply(draft):
+    elif _social_reply(app, draft):
         label, description = "本地处理", "这条消息在本机回复。"
     elif subject is None or not getattr(app, "rows", None):
         label, description = "本地处理", "拖入文件即可在本机识别并匹配，点击左侧加号也可选择文件。"
@@ -2260,7 +2405,6 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
     _render_scope(app, scope)
     _reset_meters(app, context)
     app.agent_running = True
-    app.agent_start_btn.configure(state="disabled")
     app.agent_stop_btn.pack(side="right", padx=6, before=app.agent_scope_btn)
     app.agent_stop_btn.configure(state="normal")
     _sync_reexport(app)

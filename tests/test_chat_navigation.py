@@ -59,6 +59,53 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertIsNone(app.agent_spin_timer)
         self.assertFalse(app.agent_spinner.winfo_ismapped())
 
+    def test_status_questions_follow_the_task_without_dispatching(self):
+        app = self.app
+        app.busy, app._context_revision = False, 1
+        def ask(text):
+            app.agent_input.insert("1.0", text)
+            app.update()
+            self.assertIn("本地处理", app.agent_scope_btn.cget("text"))
+            app.agent_start_btn.invoke()
+            return app.agent_chat.get("1.0", "end-1c").strip().splitlines()[-1]
+
+        self.assertIn("还没开始查账", ask("你在干嘛？"))
+        answers = []
+        agent_ui.prompt_question(app, "请选择处理方式", ("本地生成",), answers.append, notify=False)
+        self.assertIn("等你确认", ask("在忙什么呢"))
+        self.assertEqual(answers, [])
+        agent_ui._dismiss_prompt(app)
+        app.busy = True
+        agent_ui._live_status(app, "正在编制 3/8 · 银行存款")
+        timer = app.agent_spin_timer
+        self.assertIn("第 3 册", ask("做到哪了"))
+        self.assertEqual(timer, app.agent_spin_timer)
+        app.agent_input.insert("1.0", "生成全套底稿")
+        app.agent_start_btn.invoke()
+        self.assertEqual(app.agent_input.get("1.0", "end-1c"), "生成全套底稿")
+        app.agent_input.delete("1.0", "end")
+        agent_ui._live_status(app)
+        app.busy = False
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as tmp:
+            (Path(tmp) / "异常线索.html").touch()
+            pending = ["全年 200 张凭证，14 条待核线索，详见《异常线索.html》。", "待查"]
+            agent_ui._paper_status(app, Mock(app_revision=1, subject_label="星河"), 8, pending, Path(tmp),
+                                     ["先看 · 记-03"], [dict(kind="客商不符", date="2025-03-12",
+                                     voucher="记-19", evidence="甲户挂乙户", next_step="请核对回单")])
+            self.assertIn("14 条待核线索", ask("好了吗"))
+            self.assertIn("请核对回单", ask("哪些客商挂错了？"))
+            self.assertIn("甲户挂乙户", app.agent_chat.get("1.0", "end"))
+            ask("查出什么了？")
+            self.assertIn("记-03", app.agent_chat.get("1.0", "end"))
+            self.assertTrue(any(w.cget("text") == "异常线索" for w in app.agent_chat.winfo_children()
+                                if w.winfo_class() == "TButton"))
+        app._context_revision += 1
+        self.assertNotIn("星河", ask("你现在在干嘛呢？"))
+        self.assertNotIn("星河", ask("有什么异常？"))
+        app.update()
+
     @patch.object(agent_ui.theme, "motion_enabled", return_value=False)
     def test_reduced_motion_preserves_step_count_and_uptime(self, _motion):
         app = self.app

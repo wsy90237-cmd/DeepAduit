@@ -1966,10 +1966,6 @@ class App(tk.Tk):
         if hasattr(self, "agent_live") and (not busy or self.active_page == "agent"):
             from . import agent_ui
             agent_ui._live_status(self, text if busy else "")
-            if busy:
-                self.agent_start_btn.pack_forget()
-            else:
-                self.agent_start_btn.pack(side="right", before=self.agent_scope_btn)
         self.home_excel.configure(state="disabled" if busy else "normal")
         self.home_read.configure(state="disabled" if busy or self.current_subject is None else "normal")
         if busy:

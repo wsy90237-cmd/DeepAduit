@@ -1261,7 +1261,7 @@ def build_all(folder, *, subject_label, rows, resolve, papers=(), prepared_by=""
         saved = load_workbook(path, read_only=True, keep_links=False)
         try:
             sheet_count = len(saved.sheetnames)
-            if data is not None and not accounts[0].subject_id.startswith("excel-"):
+            if data is not None:
                 is_pl = accounts[0].is_profit_loss or index_no.startswith(("4-", "5-"))
                 checked = _verify_written_details(saved, index_no, accounts, data, is_pl)
                 verified.append(f"{index_no} {name} · {checked} 行明细与账套一致")
