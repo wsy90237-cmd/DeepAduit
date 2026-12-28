@@ -51,3 +51,24 @@ class PlatformTests(unittest.TestCase):
         self.assertFalse(p.allow("remote"))
         self.assertFalse(p.allow("overwrite"))
         self.assertFalse(p.allow("unknown"))
+
+    def test_office(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tb_autofill.permissions import Permissions
+        from tb_autofill.workspace_tools import execute
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for ext in ("xlsx","docx","pptx","pdf","txt"):
+                name = "发票."+ext
+                out = execute(root, Permissions(), None, "create", name, [["发票", 123]])
+                self.assertIn("123", out)
+                with self.assertRaises(FileExistsError):
+                    execute(root, Permissions(), None, "create", name, [["覆盖"]])
+            with self.assertRaises(ValueError):
+                execute(root, Permissions(), None, "read", "../data.txt")
+            with self.assertRaises(PermissionError):
+                execute(root, Permissions("只读"), None, "create", "new.txt", [["内容"]])
+            self.assertEqual(execute(root, Permissions(), None, "calculate", "2*(2+3)"),"10")
+            with self.assertRaises(ValueError):
+                execute(root, Permissions(), None, "calculate", "open(1)")

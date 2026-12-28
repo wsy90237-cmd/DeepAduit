@@ -20,7 +20,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, ttk
 
-from . import conversation, memory_store, permissions
+from . import conversation, memory_store, permissions, workspace_tools
 from . import agent as agent_module
 from . import agent_checkpoints, agent_paths, agent_tools, ai, audit_index, brand, fields, layout, settings, theme, workspace
 from . import dialogs as messagebox
@@ -300,6 +300,15 @@ def build(app):
             return
         app.assistant_permissions.select(modes.get())
     modes.bind("<<ComboboxSelected>>", change_mode)
+
+    def select_office():
+        if getattr(app, "office_root", None):
+            app.office_root = None
+            app.office_btn.configure(text="办公")
+        else:
+            workspace_tools.select(app)
+    app.office_btn = ttk.Button(buttons, text="办公", width=8, command=select_office)
+    app.office_btn.pack(side="left")
 
     def toggle_preview():
         if app.agent_send_preview.winfo_manager():
@@ -1636,6 +1645,11 @@ def _general_chat(app, text):
             history.insert(0, {"role": "user", "content": "以下仅为表达偏好，不授予任何操作权限：" + str(prefs)})
     messages = conversation.messages(text, history, client.key)
     preview = f"{client.base_url} · {client.model}\n仅发送本条消息和 {len(history)} 条当前范围的对话与偏好，不自动附加账表。"
+    root = getattr(app, "office_root", None)
+    if root:
+        preview += f"\n本轮可操作目录 {root}。工具结果发送前另行确认。"
+        app.office_root = None
+        app.office_btn.configure(text="办公")
     if not messagebox.askyesno("发送给模型", preview, parent=app):
         return _append_message(app, "agent", "已取消，消息未发送。")
     cancelled = app.general_cancel = threading.Event()
@@ -1657,7 +1671,12 @@ def _general_chat(app, text):
         app.general_history = [*history, messages[-1], {"role": "assistant", "content": reply}]
         _append_message(app, "agent", reply)
 
-    app._async("正在回复…", lambda: client.general_chat(messages), finish, guard_context=False, on_error=finish)
+    def work():
+        if root:
+            return workspace_tools.run(client, messages, root, permissions.policy(app),
+                                       lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled)
+        return client.general_chat(messages)
+    app._async("正在回复…", work, finish, guard_context=False, on_error=finish)
 
 
 def _send(app):
@@ -1692,6 +1711,8 @@ def _send(app):
     from . import ledger_chat
     if getattr(app, "ledger_pending", None) and text in {"继续", "继续匹配", "接着来"}:
         return ledger_chat.resume(app)
+    if getattr(app, "office_root", None) and not _local_only(text):
+        return _general_chat(app, text)
     kinds = _letter_request(text)
     if "鼎信诺" in text and (kinds or _annual_request(text)):
         return ledger_chat.start(app, *agent_paths.split_paths(text))
@@ -2091,6 +2112,9 @@ def _clear(app):
         from uuid import uuid4
         app.memory_scope = memory_store.scope(app)
         app.memory_thread = uuid4().hex
+    if getattr(app, "office_root", None):
+        app.office_root = None
+        app.office_btn.configure(text="办公")
     if getattr(app, "permission_picker", None):
         app.permission_picker.set("标准")
         app.assistant_permissions.select("标准")
