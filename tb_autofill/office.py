@@ -65,8 +65,12 @@ def create(p, rows):
     if ext == ".xlsx":
         from openpyxl import Workbook
         book = Workbook()
+        amounts = {i for i, title in enumerate(rows[0])
+                   if re.search("金额|合计|余额|收入|支出|费用|总额|单价|数量|税额|成本|销售额", str(title))}
         for row in rows:
-            book.active.append(row)
+            book.active.append([float(v.replace(",", "")) if i in amounts and isinstance(v, str)
+                                and re.fullmatch(r"-?(?:\d{1,13}|\d{1,3}(?:,\d{3}){1,3})(?:\.\d{1,2})?", v)
+                                else v for i, v in enumerate(row)])
         for row in book.active:
             for cell in row:
                 if cell.data_type == "f":

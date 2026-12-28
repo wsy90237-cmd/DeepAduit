@@ -77,9 +77,11 @@ class ChatNavigationTests(unittest.TestCase):
         agent_ui._dismiss_prompt(app)
         app.busy = True
         agent_ui._live_status(app, "正在编制 3/8 · 银行存款")
-        timer = app.agent_spin_timer
+        # update() 可能跨过一帧，Tk 会重新分配 after ID。检查任务没有重启且定时器仍然有效。
+        started = app.agent_spin_started
         self.assertIn("第 3 册", ask("做到哪了"))
-        self.assertEqual(timer, app.agent_spin_timer)
+        self.assertEqual(started, app.agent_spin_started)
+        self.assertIn(app.agent_spin_timer, app.tk.splitlist(app.tk.call("after", "info")))
         app.agent_input.insert("1.0", "生成全套底稿")
         app.agent_start_btn.invoke()
         self.assertEqual(app.agent_input.get("1.0", "end-1c"), "生成全套底稿")
@@ -122,7 +124,7 @@ class ChatNavigationTests(unittest.TestCase):
         agent_ui._refresh_shortcuts(app)
         app.update()
         actions = app.agent_shortcuts.winfo_children()
-        actions[-1].invoke()
+        app.attachment_options()[-1][1]()
         self.assertIn("试跑全套底稿", app.agent_input.get("1.0", "end"))
         app.geometry("460x610")
         app.update()
@@ -139,7 +141,7 @@ class ChatNavigationTests(unittest.TestCase):
     def test_dxn_trial_is_an_editable_draft(self):
         app = self.app
         agent_ui._refresh_shortcuts(app)
-        app.agent_shortcuts.winfo_children()[-1].invoke()
+        app.attachment_options()[-1][1]()
         self.assertEqual(app.agent_input.get("1.0", "end-1c"),
                          "读取鼎信诺账套，用DeepSeek试跑全套底稿，生成银行和往来询证函，负数客商重分类")
         self.assertFalse(app.agent_chat.get("1.0", "end-1c"))
@@ -182,7 +184,7 @@ class ChatNavigationTests(unittest.TestCase):
         app = self.app
         agent_ui._refresh_shortcuts(app)
         with patch.object(ledger_chat, "browse") as browse:
-            app.agent_shortcuts.winfo_children()[0].invoke()
+            app.attachment_options()[0][1]()
             browse.assert_called_once_with(app)
         app.loaded_subject = object()
         app.rows = [object()]

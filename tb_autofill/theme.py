@@ -535,6 +535,7 @@ class StatTile(tk.Frame):
 # ---------- 线性图标与小部件 ----------
 # 图标按 24×24 网格写成折线，画在 Canvas 上随 DPI 缩放；不依赖图片文件或 emoji 字体。
 ICONS = {
+    "write": [[(4, 16), (16, 4), (20, 8), (8, 20), (3, 21), (4, 16)], [(13, 7), (17, 11)]],
     "tb": [[(3, 10), (12, 3), (21, 10), (21, 20), (15, 20), (15, 14), (9, 14), (9, 20), (3, 20), (3, 10)]],
     "agent": [[(3, 5), (21, 5), (21, 17), (10, 17), (5, 21), (5, 17), (3, 17), (3, 5)]],
     "papers": [[(3, 4), (21, 4), (21, 20), (3, 20), (3, 4)], [(3, 9), (21, 9)],
@@ -589,7 +590,7 @@ class Action(tk.Canvas):
         super().__init__(parent, width=width, height=height, bg=parent.cget("bg"), bd=0,
                          highlightthickness=0, cursor="hand2", takefocus=1)
         self.command = command
-        base = ACCENT if primary else parent.cget("bg") if quiet else SURFACE
+        base = "#C66548" if icon == "send" else ACCENT if primary else parent.cget("bg") if quiet else SURFACE
         edge = "" if primary or quiet else HAIRLINE
         ink = SURFACE if primary else INK_SOFT
         shape = rounded_rect(self, 1, 1, width - 1, height - 1, px(self, 10) if primary else height / 2,

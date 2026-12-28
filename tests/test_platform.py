@@ -141,3 +141,29 @@ class PlatformTests(unittest.TestCase):
             result = run(Client(),[{}],path,Permissions(),lambda msg: False,Event())
             self.assertEqual(calls,[1])
             self.assertIn("未发送", result)
+
+    def test_draft_follows_user_corrections(self):
+        history = [{"role":"user", "content":"帮我写微信催客户发流水"}]
+        self.assertTrue(conversation.drafting("再短一点", history))
+        self.assertFalse(conversation.drafting("今天吃什么", history))
+        self.assertIn("材料时间范围", conversation.messages("再短一点", history, "")[0]["content"])
+
+    def test_recent_scope_and_numeric_excel(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from openpyxl import load_workbook
+        from tb_autofill import memory_store, office
+        with TemporaryDirectory() as tmp:
+            db = memory_store.Archive(Path(tmp)/"chat.db")
+            db.save("general", "1", "甲", "ok")
+            db.save("general", "2", "乙", "ok")
+            db.save("general", "1", "继续", "ok")
+            db.save("project", "3", "客户数据", "ok")
+            self.assertEqual(db.recent("general"), [("1", "甲"), ("2", "乙")])
+            path = Path(tmp)/"汇总.xlsx"
+            office.create(path, [["编号", "金额"], ["001", "400"], ["002", "1,250.32"]])
+            book = load_workbook(path)
+            try:
+                self.assertEqual(list(book.active.values)[1:], [("001",400),("002",1250.32)])
+            finally:
+                book.close()

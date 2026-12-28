@@ -174,8 +174,9 @@ def build_shell(app):
     app.rowconfigure(0, weight=1)
     # 导航宽度随 DPI 折算；分隔线用 1px 网格列，不再用绝对坐标 place(207)，
     # 否则缩放后线会脱离导航边缘。
-    rail_width = theme.px(app, 184)
+    rail_width = theme.px(app, 208)
     sidebar = tk.Frame(app, bg=NAV, width=rail_width)
+    app.conversation_rail = sidebar
     sidebar.grid(row=0, column=0, sticky="ns")
     sidebar.pack_propagate(False)
     divider = tk.Frame(app, bg=theme.HAIRLINE, width=1)
@@ -192,11 +193,18 @@ def build_shell(app):
     app.toggle_sidebar = toggle_sidebar
 
     brand_row = tk.Frame(sidebar, bg=NAV)
-    brand_row.pack(fill="x", padx=theme.px(app, 16), pady=(24, 28))
+    brand_row.pack(fill="x", padx=theme.px(app, 16), pady=(18, 20))
     tk.Label(brand_row, image=app.brand_small, bg=NAV, bd=0).pack(side="left")
     tk.Label(brand_row, text=APP_NAME, bg=NAV, fg=theme.INK,
-             font=(theme.FAMILY["latin"], 18, "bold")).pack(side="left", padx=(9, 0))
+             font=(theme.FAMILY["latin"], 16, "bold")).pack(side="left", padx=(9, 0))
 
+    def new_dialog():
+        from . import agent_ui
+        navigate(app, "agent")
+        agent_ui._clear(app)
+        app.agent_input.focus_set()
+
+    NavItem(sidebar, "plus", "新对话", new_dialog).pack(fill="x", padx=12, pady=1)
     app.nav_buttons = {}
     app.nav_rows = {}
     app.active_page = "agent"
@@ -215,6 +223,8 @@ def build_shell(app):
     app.nav_buttons["security"] = settings_item
     app.nav_rows["security"] = settings_item
 
+    app.recent_chats = tk.Frame(sidebar, bg=NAV)
+    app.recent_chats.pack(fill="both", expand=True, padx=theme.px(app, 14), pady=(26, 8))
     app.content = tk.Frame(app, bg=BG)
     app.content.grid(row=0, column=1, sticky="nsew")
     app.content.columnconfigure(0, weight=1)

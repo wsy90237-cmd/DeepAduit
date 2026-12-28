@@ -1057,7 +1057,7 @@ class App(tk.Tk):
         if event.widget is self and not hasattr(self, "_drop_proc"):
             from . import file_drop, ledger_chat
             if file_drop.install(self, lambda paths: ledger_chat.drop(self, paths)):
-                self.agent_input_hint.configure(text="拖入文件，告诉我想核对什么…")
+                self.agent_input_hint.configure(text="发消息，或拖入文件…")
 
     # ---------- 基础设施 ----------
 

@@ -76,7 +76,9 @@ def build(app):
                                       command=lambda: _pick_pending(app))
     details_btn = ttk.Button(controls, text="任务与文件", style="Quiet.TButton")
     details_btn.pack(side="right")
-    theme.Action(controls, "新对话", lambda: _clear(app), icon="plus", quiet=True).pack(side="right")
+    app.bind("<Control-n>", lambda e: _clear(app), add="+")
+    if not getattr(app, "conversation_rail", None):
+        theme.Action(controls, "新对话", lambda: _clear(app), icon="plus", quiet=True).pack(side="right")
     app.chat_title.pack(side="left", padx=8)
 
     # ---- 对话 ----
@@ -84,7 +86,7 @@ def build(app):
     chat.grid(row=1, column=0, sticky="nsew")
     chat.rowconfigure(0, weight=1)
     chat.columnconfigure(0, weight=1)
-    app.agent_chat = tk.Text(chat, state="disabled", wrap="word", relief="flat", borderwidth=0,
+    app.agent_chat = tk.Text(chat, state="disabled", wrap="char", relief="flat", borderwidth=0,
                              width=1, height=1, bg=BG, fg=TX, font=theme.font(10),
                              padx=4, pady=8, cursor="arrow", highlightthickness=0,
                              spacing1=2, spacing3=2)
@@ -164,11 +166,11 @@ def build(app):
     app.agent_welcome = tk.Frame(app.agent_chat, bg=BG)
     app.agent_greeting = tk.Label(app.agent_welcome, text="今天想聊点什么？", fg=TX, bg=BG,
                                   image=app.agent_avatar_photo or "", compound="left", padx=theme.px(app, 10),
-                                  font=theme.font(24, family="display"))
+                                  font=theme.font(25, family="display"))
     app.agent_greeting.pack()
     app.agent_intro = _label(app.agent_welcome, "直接聊聊，选择办公目录，或者拖入科目余额表开始核对。", bg=BG, size=10)
     app.agent_intro.configure(justify="center")
-    app.agent_intro.pack(pady=(12, 6))
+    app.agent_intro.pack_forget()
     app.agent_shortcuts = tk.Frame(chat, bg=BG)
     chat.bind("<Configure>", lambda event: _fit_shortcuts(app, event.width), add="+")
     from . import ledger_chat
@@ -209,7 +211,7 @@ def build(app):
     composer.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(12, 0))
     composer.columnconfigure(0, weight=1)
     editor = tk.Frame(composer, bg=CARD)
-    editor.grid(sticky="ew", padx=theme.px(app, 12), pady=theme.px(app, 10))
+    editor.grid(sticky="ew", padx=theme.px(app, 15), pady=(theme.px(app, 14), theme.px(app, 10)))
     editor.columnconfigure(0, weight=1)
     app.agent_input = tk.Text(editor, height=2, width=1, wrap="char", relief="flat", borderwidth=0,
                               selectbackground=theme.ACCENT_SOFT, selectforeground=TX,
@@ -218,7 +220,7 @@ def build(app):
                               highlightthickness=0, insertbackground=TX)
     app.agent_input.grid(row=0, column=0, sticky="ew")
     app.agent_input.bind("<Return>", _on_send_key)
-    app.agent_input_hint = tk.Label(editor, text=f"想和 {brand.AGENT_NAME} 聊点什么？", bg=CARD,
+    app.agent_input_hint = tk.Label(editor, text="发消息，或拖入文件…", bg=CARD,
                                     fg=SEC, font=theme.font(11), cursor="xterm", bd=0, padx=0, pady=0)
     app.agent_input_hint.bind("<Button-1>", lambda _event: app.agent_input.focus_set())
 
@@ -253,59 +255,19 @@ def build(app):
 
     def draw_composer(_event=None):
         composer.delete("outline")
-        outline = theme.HAIRLINE_STRONG if composer.focus_get() is app.agent_input else BORDER
+        outline = "#D8D4CB" if composer.focus_get() is app.agent_input else BORDER
         theme.rounded_rect(composer, 1, 1, composer.winfo_width() - 1, composer.winfo_height() - 1,
-                           theme.px(app, 20), fill=CARD, outline=outline, tags="outline")
+                           theme.px(app, 31), fill=CARD, outline=outline, tags="outline")
 
     composer.bind("<Configure>", draw_composer, add="+")
     for surface in (composer, editor):
         surface.bind("<Button-1>", lambda _event: app.agent_input.focus_set())
     app.agent_input.bind("<FocusIn>", draw_composer, add="+")
     app.agent_input.bind("<FocusOut>", draw_composer, add="+")
-    toolbar = tk.Frame(editor, bg=CARD)
-    toolbar.grid(row=2, column=0, sticky="ew")
     buttons = tk.Frame(editor, bg=CARD)
-    buttons.grid(row=3, column=0, sticky="ew", pady=(3, 0))
-    theme.Action(buttons, "", lambda: ledger_chat.browse(app), icon="plus",
-                 quiet=True).pack(side="left", padx=(0, 6))
-
+    buttons.grid(row=2, column=0, sticky="ew", pady=(6, 0))
     store = getattr(app, "store", None)
-    if store:
-        current = store.data.get("model", settings.MODELS[0])
-        picker = ttk.Combobox(toolbar, width=15, state="readonly",
-                              values=tuple(dict.fromkeys((current, *settings.MODELS))))
-        app.assistant_model_picker = picker
-        picker.set(current)
-        picker.pack(side="left", padx=3)
-
-        def choose_model(event):
-            try:
-                store.save_model(picker.get())
-            except (settings.SettingsError, OSError) as exc:
-                picker.set(store.data["model"])
-                messagebox.showerror("切换失败", str(exc), parent=app)
-            _refresh_send_preview(app, app.loaded_subject)
-        picker.bind("<<ComboboxSelected>>", choose_model)
-
-    if getattr(store, "path", None):
-        ttk.Button(toolbar, text="记忆", width=5, command=lambda: memory_store.manage(app)).pack(side="left")
-
     app.assistant_permissions = permissions.Permissions()
-    modes = ttk.Combobox(toolbar, width=8, state="readonly", values=permissions.MODES)
-    modes.set("标准")
-    modes.pack(side="left", padx=2)
-    app.permission_picker = modes
-
-    def change_mode(event):
-        if app.busy or app.agent_running or app.agent_prompt_active:
-            modes.set(app.assistant_permissions.mode)
-            _append_message(app, "sys", "请先停止当前任务，再切换权限。")
-            return
-        app.assistant_permissions.select(modes.get())
-    modes.bind("<<ComboboxSelected>>", change_mode)
-
-    if getattr(store, "path", None):
-        ttk.Button(toolbar, text="技能", width=5, command=lambda: extensions.manage(app)).pack(side="left")
 
     def select_office():
         if getattr(app, "office_root", None):
@@ -314,8 +276,81 @@ def build(app):
         else:
             workspace_tools.select(app)
         _refresh_send_preview(app, app.loaded_subject)
-    app.office_btn = ttk.Button(toolbar, text="办公", width=8, command=select_office)
-    app.office_btn.pack(side="left")
+
+    def flat(text, command):
+        return tk.Button(buttons, text=text, command=command, relief="flat", overrelief="flat",
+                         bg=CARD, fg=theme.INK_SOFT, activebackground=theme.SURFACE_ALT,
+                         activeforeground=TX, bd=0, highlightthickness=0, padx=7, pady=5,
+                         font=theme.font(10), cursor="hand2")
+
+    def popup(widget, options):
+        menu = tk.Menu(widget, tearoff=False, font=theme.font(10))
+        for label, action in options:
+            if action:
+                menu.add_command(label=label, command=action)
+            else:
+                menu.add_separator()
+        try:
+            menu.tk_popup(widget.winfo_rootx(), widget.winfo_rooty()+widget.winfo_height())
+        finally:
+            menu.grab_release()
+            menu.destroy()
+
+    def attachment_options():
+        actions = [("添加账表或模板…", lambda: ledger_chat.browse(app)),
+                   ("取消办公目录" if getattr(app, "office_root", None) else "选择办公目录…", select_office),
+                   ("读取桌面余额表", lambda: ledger_chat.discover(app, "读取桌面余额表")),
+                   ("打开鼎信诺账套", lambda: ledger_chat.discover(app)),
+                   ("试跑底稿", lambda: suggest(app, "读取桌面上的余额表和序时簿，试跑全套底稿")),
+                   ("鼎信诺试跑", lambda: suggest(app, "读取鼎信诺账套，用DeepSeek试跑全套底稿，生成银行和往来询证函，负数客商重分类"))]
+        if getattr(store, "path", None):
+            actions.extend([("", None), ("记忆与原文", lambda: memory_store.manage(app)),
+                            ("技能与 MCP", lambda: extensions.manage(app))])
+        return actions
+
+    app.attachment_options = attachment_options
+
+    def add():
+        popup(plus, attachment_options())
+
+    plus = theme.Action(buttons, "", add, icon="plus", quiet=True)
+    plus.pack(side="left")
+    app.attachment_btn = plus
+    app.office_btn = flat("办公", select_office)
+
+    def choose_mode(mode):
+        if app.busy or app.agent_running or app.agent_prompt_active:
+            return
+        app.assistant_permissions.select(mode)
+        modes.configure(text=mode + "  ▾")
+
+    modes = flat("标准  ▾", lambda: popup(modes, [(m, lambda value=m: choose_mode(value))
+                                                  for m in permissions.MODES]))
+    modes.pack(side="left")
+    app.permission_picker = modes
+
+    def model_label():
+        model = store.data.get("model") or settings.MODELS[0]
+        label = {"deepseek-flash": "DeepSeek Flash", "deepseek-v4-pro": "DeepSeek V4 Pro"}.get(model, model)
+        return (label if len(label) <= 20 else label[:18]+"…")+"  ▾"
+
+    def choose_model(model):
+        if app.busy or app.agent_running:
+            return
+        try:
+            store.save_model(model)
+        except (settings.SettingsError, OSError) as exc:
+            messagebox.showerror("切换失败", str(exc), parent=app)
+        picker.configure(text=model_label())
+        _refresh_send_preview(app, app.loaded_subject)
+
+    if store:
+        models = dict.fromkeys((store.data.get("model") or settings.MODELS[0], *settings.MODELS))
+        def model_menu():
+            models[store.data["model"]] = None
+            popup(picker, [(m, lambda value=m: choose_model(value)) for m in models])
+        picker = flat(model_label(), model_menu)
+        app.sync_model_label = lambda: picker.configure(text=model_label())
 
     def toggle_preview():
         if app.agent_send_preview.winfo_manager():
@@ -324,21 +359,13 @@ def build(app):
             app.agent_send_preview.grid()
         _refresh_send_preview(app, app.loaded_subject)
 
-    app.agent_scope_btn = ttk.Button(buttons, text="本地处理", style="CardQuiet.TButton",
-                                      command=toggle_preview)
-    app.agent_scope_btn.pack(side="left")
+    app.agent_scope_btn = flat("发送范围", toggle_preview)
     app.agent_start_btn = theme.Action(buttons, "", lambda: _send(app), icon="send", primary=True)
     app.agent_start_btn.pack(side="right")
+    if store:
+        picker.pack(side="right", padx=4)
     app.agent_stop_btn = ttk.Button(buttons, text="停止", style="CardQuiet.TButton", command=lambda: stop(app), state="disabled")
-    key_hint = _label(buttons, "Shift + Enter 换行")
-
-    def fit_hint(event):
-        if event.width >= theme.px(app, 510):
-            key_hint.pack(side="right", padx=theme.px(app, 12))
-        else:
-            key_hint.pack_forget()
-
-    buttons.bind("<Configure>", fit_hint)
+    _refresh_send_preview(app, app.loaded_subject)
 
     # ---- 右侧：本次运行 ----
     side_area = layout.scroll_host(main, bg=BG)
@@ -358,7 +385,7 @@ def build(app):
             details_open = False
         elif toggle:
             details_open = not details_open
-        limit = theme.px(app, 1080 if details_open and not compact else 700)
+        limit = theme.px(app, 1080 if details_open and not compact else 664)
         gutter = max(theme.px(app, 14 if compact else 24), (page.winfo_width() - limit) // 2)
         main.grid_configure(padx=gutter)
         if getattr(app, "agent_has_pending", False):
@@ -984,17 +1011,9 @@ def _refresh_shortcuts(app):
         theme.Action(bar, "查余额示例", lambda: suggest(app, "银行存款期末余额是多少？"),
                      icon="notes").pack(side="left", padx=4)
     else:
-        theme.Action(bar, "添加文件", lambda: ledger_chat.browse(app),
-                     icon="papers").pack(side="left", padx=5)
-        theme.Action(bar, "桌面余额表", lambda: ledger_chat.discover(app, "读取桌面余额表"),
-                     icon="notes").pack(side="left", padx=5)
-        theme.Action(bar, "鼎信诺", lambda: ledger_chat.discover(app),
-                     icon="folder").pack(side="left", padx=5)
-        theme.Action(bar, "试跑底稿", lambda: suggest(app, "读取桌面上的余额表和序时簿，试跑全套底稿"),
-                     icon="notes").pack(side="left", padx=5)
-        theme.Action(bar, "鼎信诺试跑", lambda: suggest(
-            app, "读取鼎信诺账套，用DeepSeek试跑全套底稿，生成银行和往来询证函，负数客商重分类"),
-            icon="folder").pack(side="left", padx=5)
+        theme.Action(bar, "写作", lambda: suggest(app, "帮我写一段"), icon="write").pack(side="left")
+        theme.Action(bar, "分析文件", app.office_btn.invoke, icon="report").pack(side="left")
+        theme.Action(bar, "审计", app.attachment_btn.invoke, icon="papers").pack(side="left")
     app.agent_shortcut_state = state
     for button in bar.pack_slaves():
         button.pack_forget()
@@ -1291,6 +1310,10 @@ def _social_reply(app, text):
             return _status_reply(app)
         if not app.loaded_subject:
             return "我还没有能复核的结果。把余额表和序时簿拖进来，我可以帮你逐张看凭证。"
+    if (not app.loaded_subject and not getattr(app, "busy", False) and not app.agent_running
+            and not getattr(app, "agent_prompt_active", None) and conversation.general(app, text)
+            and not getattr(app, "last_paper_review", None)):
+        return ""
     if re.fullmatch(r"(?:请问|嗨|你好|嘿)?[，,]?(?:你)?(?:现在|这会儿|目前|刚才)?(?:正?在)?"
                     r"(?:干[嘛吗啥]|[忙做]啥|[忙做干]什么|忙(?:不忙|吗)|[做查跑]到哪[里儿]?了?|"
                     r"进度(?:怎么样|如何|到哪了)?|好了吗|好了没|[忙做查跑]完了吗|"
@@ -1303,7 +1326,7 @@ def _social_reply(app, text):
     if re.fullmatch(r"你好[呀啊哇]?|您好|你好呀\s*attesta|嗨|哈[喽啰]|hi|hello|早上好|下午好|晚上好", phrase):
         if getattr(app, "busy", False) or app.agent_running or getattr(app, "agent_prompt_active", None):
             return "我在呢。" + _status_reply(app)
-        return "你好。今天想先核对哪一项？"
+        return "你好！"
     if re.fullmatch(r"(?:请问)?你(?:这个|的)?(?:能力怎么样|有什么能力|能做什么|会什么|可以做什么|能干什么|能帮我做什么)[呀呢啊]?", phrase):
         return ("我能在本机读取鼎信诺账套或 Excel，核对余额表和序时簿，自动匹配报表项目。\n"
                 "拖入余额表和序时簿后，告诉我「生成全套底稿」，我会准备账面 TB、底稿和优先核查的凭证清单。")
@@ -1663,8 +1686,12 @@ def _general_chat(app, text):
         app.office_btn.configure(text="办公")
     if archive and history and key != "general":
         preview += "\n包含本项目历史，可能涉及客户和金额。"
-    if not messagebox.askyesno("发送给模型", preview, parent=app):
+    consent = (client.base_url, client.model, thread if archive else None)
+    ordinary = archive and key == "general" and not root
+    if (not ordinary or getattr(app, "chat_consent", None) != consent) and not messagebox.askyesno(
+            "发送给模型", preview + ("\n此对话后续普通消息及历史将发送至同一模型。切换模型或新建对话后会重新确认。" if ordinary else ""), parent=app):
         return _append_message(app, "agent", "已取消，消息未发送。")
+    app.chat_consent = consent if ordinary else None
     cancelled = app.general_cancel = threading.Event()
     app.agent_stop_btn.pack(side="right")
     app.agent_stop_btn.configure(state="normal")
@@ -1681,6 +1708,7 @@ def _general_chat(app, text):
             if memory_store.scope(app) != key:
                 return _append_message(app, "warning", "项目已切换，旧回复已丢弃。")
             db.save(key, thread, messages[-1]["content"], reply, client.base_url)
+            _recent(app)
         if not archive:
             app.general_history = [*history, messages[-1], {"role": "assistant", "content": reply}]
         _append_message(app, "agent", reply)
@@ -1725,7 +1753,7 @@ def _send(app):
     from . import ledger_chat
     if getattr(app, "ledger_pending", None) and text in {"继续", "继续匹配", "接着来"}:
         return ledger_chat.resume(app)
-    if app.loaded_subject and app.rows and conversation.concern(text):
+    if not getattr(app, "office_root", None) and app.loaded_subject and app.rows and conversation.concern(text):
         from . import excel_source
         subject, rows = app.loaded_subject, tuple(app.rows)
         def examine():
@@ -1736,7 +1764,11 @@ def _send(app):
             _remember_chat_turn(app, text, result)
         return app._async("核对本地账面余额…", examine, show,
                           on_error=lambda exc: _append_message(app, "warning", str(exc)))
-    if getattr(app, "office_root", None) and not _local_only(text):
+    if getattr(app, "office_root", None):
+        if _local_only(text):
+            app.office_root = None
+            app.office_btn.pack_forget()
+            return _append_message(app, "agent", "这条要求离线处理，未向模型发送消息或目录内容。")
         return _general_chat(app, text)
     kinds = _letter_request(text)
     if "鼎信诺" in text and (kinds or _annual_request(text)):
@@ -2120,6 +2152,58 @@ def _requested_period(text):
     return "opening" if "期初" in matches else "ending" if "期末" in matches else ""
 
 
+def _recent(app):
+    rail = getattr(app, "recent_chats", None)
+    if rail is None or not getattr(getattr(app, "store", None), "path", None):
+        return
+    for child in rail.winfo_children():
+        child.destroy()
+    # 仅展示非项目对话，避免在切换客户时显示客户信息。
+    if app.loaded_subject:
+        return
+    db = memory_store.Archive(app.store.path.with_name("conversation.sqlite3"))
+    records = db.recent("general")
+    if not records:
+        return
+
+    def resume(thread):
+        if app.busy or app.agent_running or app.loaded_subject:
+            return
+        workspace.navigate(app, "agent")
+        if app.agent_input.get("1.0", "end").strip() and not messagebox.askyesno(
+                "切换对话", "输入框里还有草稿，要放弃草稿并切换吗？", parent=app):
+            return
+        _clear(app)
+        app.memory_thread = thread
+        for question, reply in db.search("general", thread):
+            _append_message(app, "me", question)
+            _append_message(app, "agent", reply)
+        _recent(app)
+        app.agent_input.focus_set()
+
+    tk.Label(rail, text="最近对话", bg=theme.RAIL, fg=theme.MUTED, font=theme.font(10)).pack(
+        anchor="w", padx=7, pady=(0, 9))
+    for thread, question in records:
+        title = " ".join(question.split())
+        if title in {"你好", "你好。", "嗨", "hi", "您好"}:
+            turns = db.search("general", thread)
+            if len(turns) > 1:
+                title = " ".join(turns[1][0].split())
+        title = re.split("[。！？\\n]", title, maxsplit=1)[0] or title
+        font = tkfont.Font(root=app, font=theme.font(10))
+        while len(title) > 1 and font.measure(title) > theme.px(app, 150):
+            title = title[:-2] + "…"
+        active = thread == getattr(app, "memory_thread", None)
+        bg = theme.RAIL_ACTIVE if active else theme.RAIL
+        button = tk.Button(rail, text=title, anchor="w", font=theme.font(10), fg=theme.INK_SOFT,
+                           bg=bg, activebackground=theme.RAIL_HOVER, bd=0, relief="flat",
+                           cursor="hand2", highlightthickness=0, padx=9, pady=7,
+                           command=lambda value=thread: resume(value))
+        button.pack(fill="x", pady=1)
+        button.bind("<Enter>", lambda e: e.widget.configure(bg=theme.RAIL_HOVER))
+        button.bind("<Leave>", lambda e, original=bg: e.widget.configure(bg=original))
+
+
 def _clear(app):
     if app.agent_running or app.busy:
         return
@@ -2141,9 +2225,11 @@ def _clear(app):
         app.office_root = None
         app.office_btn.configure(text="办公")
     if getattr(app, "permission_picker", None):
-        app.permission_picker.set("标准")
+        app.permission_picker.configure(text="标准  ▾")
         app.assistant_permissions.select("标准")
+    app.chat_consent = None
     app.general_history = []
+    _recent(app)
     app.agent_chat_turns = []
     app.agent_chat.configure(state="normal")
     app.agent_chat.delete("1.0", "end")
@@ -2205,8 +2291,8 @@ def _refresh_send_preview(app, subject):
     elif _social_reply(app, draft):
         label, description = "本地处理", "这条消息在本机回复。"
     elif draft and conversation.general(app, draft) and not _local_only(draft):
-        label = "通用对话 · 发送范围"
-        description = f"{store.data.get('base_url', settings.DEFAULT_BASE_URL)} · {store.data['model']}，仅发送对话，不自动附带项目。"
+        label = "通用对话"
+        description = f"{store.data.get('base_url', settings.DEFAULT_BASE_URL)} · {store.data['model']}，发送本轮消息、当前对话历史及偏好。"
     elif subject is None or not getattr(app, "rows", None):
         label, description = "本地处理", "拖入文件即可在本机识别并匹配，点击左侧加号也可选择文件。"
     elif not store or not store.has_key or not store.data.get("ai_enabled"):
@@ -2220,7 +2306,20 @@ def _refresh_send_preview(app, subject):
         host, description = _scope_preview(app, _request_scope(objective, stages, template_possible))
         label = f"{host[:28]}{'…' if len(host) > 28 else ''} · 发送范围"
     arrow = "▴" if preview.winfo_manager() else "▾"
-    button.configure(text=f"{label} {arrow}")
+    if draft or subject or getattr(app, "office_root", None):
+        if app.agent_composer.winfo_width() < theme.px(app, 515):
+            label = "范围"
+        button.configure(text=f"{label} {arrow}")
+        if not button.winfo_manager():
+            button.pack(side="left")
+    else:
+        button.configure(text=f"发送范围 {arrow}")
+        button.pack_forget()
+        preview.grid_remove()
+    if getattr(app, "office_root", None):
+        app.office_btn.pack(side="left")
+    else:
+        app.office_btn.pack_forget()
     preview.configure(text=description)
 
 
@@ -2228,12 +2327,16 @@ def refresh(app):
     if not hasattr(app, "agent_context_var"):
         return
     subject = getattr(app, "loaded_subject", None)
-    if hasattr(app, "assistant_model_picker") and getattr(app, "store", None):
-        picker = app.assistant_model_picker
-        current = app.store.data.get("model", settings.MODELS[0])
-        if picker.get() != current:
-            picker.configure(values=tuple(dict.fromkeys((current, *picker.cget("values")))))
-            picker.set(current)
+    if getattr(app, "_recent_subject", False) != subject:
+        if subject is None and getattr(getattr(app, "store", None), "path", None):
+            # 首页不暗中继承上次关闭前的聊天，点左侧标题才会恢复原文。
+            from uuid import uuid4
+            app.memory_scope, app.memory_thread = "general", uuid4().hex
+            app.chat_consent = None
+        app._recent_subject = subject
+        _recent(app)
+    if hasattr(app, "sync_model_label"):
+        app.sync_model_label()
     if hasattr(app, "agent_intro"):
         _refresh_shortcuts(app)
         app.chat_title.configure(text=f"{subject.name[:20]}  ·  {subject.year}.{subject.month:02d}"
@@ -2242,6 +2345,10 @@ def refresh(app):
         intro = (f"{subject.name} · {subject.year}-{subject.month:02d} · 余额表 {len(app.rows):,} 行"
                  if subject else "直接聊聊，选择办公目录，或者拖入科目余额表开始核对。")
         app.agent_intro.configure(text=intro, wraplength=theme.px(app, 430))
+        if subject:
+            app.agent_intro.pack(pady=(10, 4))
+        else:
+            app.agent_intro.pack_forget()
     _chat_history_for(app, _conversation_key(app))
     previous = getattr(app, "agent_view_subject", None)
     if subject is not None:
@@ -2581,7 +2688,7 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
     _render_scope(app, scope)
     _reset_meters(app, context)
     app.agent_running = True
-    app.agent_stop_btn.pack(side="right", padx=6, before=app.agent_scope_btn)
+    app.agent_stop_btn.pack(side="right", padx=6)
     app.agent_stop_btn.configure(state="normal")
     _sync_reexport(app)
     _show_artifacts(app, context)

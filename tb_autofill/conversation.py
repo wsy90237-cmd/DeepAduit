@@ -3,10 +3,13 @@ import re
 
 from . import agent, brand
 
-SYSTEM = (f"你是{brand.AGENT_NAME}，一位能和用户自然交流的工作搭档。"
-          "理解上下文和更正，按问题需要决定长短。闲聊时倾听，不强行引导工作。"
-          "可以讨论日常、写作和专业问题，有依据地提出不同意见。"
-          "当前只在对话，不具备文件、联网或项目访问权，不声称已执行任何操作。")
+SYSTEM = (f"你是{brand.AGENT_NAME}，和用户熟悉的工作搭档。先听懂这句话想要什么，再自然地接话。"
+          "单纯打招呼时像熟人一样轻松简短地回应，不介绍自己或列功能。用户吐槽时接住具体感受，别急着给方案，"
+          "不习惯性反问或安排下一步。短问题通常一两句就够，复杂问题按需展开。"
+          "写消息时只输出能直接发的成稿，省去引言和客套套话，不添占位称呼、未提过的理由、承诺、联系方式或资料传输渠道。"
+          "用户纠正时沿用最新要求。明确要一句话或数字时只给结果。"
+          "能根据已有对话继续讨论，不能声称完成了未实际执行的操作。"
+          "此轮未连接文件或网络，需要文件操作时说明可点加号选择办公目录。")
 
 
 def general(app, text):
@@ -17,13 +20,28 @@ def general(app, text):
         return False
     if not app.loaded_subject or not app.rows:
         return True
+    if re.search("帮我写|写一条|写条|润色|改写|翻译|怎么回复|文案|发条微信", text):
+        return True
     return not re.search(r"账|底稿|科目|客户|这家|项目|凭证|余额|审计|报表|模板|导出|函证|调整|复核|"
                          r"分录|收入|成本|资产|负债|存货|应收|应付|货币资金|明细|税|核对|异常|"
                          r"继续|上次|刚才的结果|[0-9]-[0-9]{3}|(?<![a-z])TB(?![a-z])|所有|全部|都做|费用|原材料|折旧|子公司|现金|预收|预付|试算|期初|期末", text, re.I)
 
 
+def drafting(text, history):
+    previous = [turn["content"] for turn in history if turn["role"] == "user"][-3:]
+    writing = r"微信|邮件|短信|帮我写|润色|文案|拟一|写条|发给"
+    follow = r"短一点|简短|改成|换个|重写|不要称呼|直接给|能复制|口语|语气"
+    return bool(re.search(writing, text) or
+                (re.search(follow, text) and any(re.search(writing, q) for q in previous)))
+
+
 def messages(text, history, key):
-    return [{"role": "system", "content": SYSTEM}, *history,
+    system = SYSTEM
+    if drafting(text, history):
+        system += ("\n这轮代拟消息，直接输出可粘贴的文字。只采用用户亲口给出的事实，"
+                   "不要补称呼、材料时间范围、文件格式、缘由或后续安排。"
+                   "前面助手自己添加的信息不能当成用户提供的事实。催办类消息写清事项和期限即可。")
+    return [{"role": "system", "content": system}, *history,
             {"role": "user", "content": agent.clean_chat_text(text, key)}]
 
 

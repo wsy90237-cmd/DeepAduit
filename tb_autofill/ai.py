@@ -415,9 +415,11 @@ class DeepSeekClient:
 
 
     def general_chat(self, messages):
+        from .conversation import drafting
+        writing = drafting(messages[-1]["content"], messages[:-1])
         response = self._request("/chat/completions", {
             "model": self.model, "messages": messages, "stream": False,
-            "temperature": 0.65, "max_tokens": 2048,
+            "temperature": 0.2 if writing else 0.55, "max_tokens": 2048,
         })
         try:
             choice = response["choices"][0]

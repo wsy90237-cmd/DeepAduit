@@ -39,6 +39,12 @@ class Archive:
         with closing(sqlite3.connect(self.path)) as db, db:
             return db.execute(query, params).fetchall()
 
+    def recent(self, scope):
+        return self.sql("""SELECT t.thread, t.question FROM turns t JOIN
+                           (SELECT thread, min(id) first, max(id) last FROM turns
+                            WHERE scope=? GROUP BY thread ORDER BY last DESC LIMIT 12) s
+                           ON t.id=s.first ORDER BY s.last DESC""", (scope,))
+
     def latest(self, scope):
         rows = self.sql("SELECT thread FROM turns WHERE scope=? ORDER BY id DESC LIMIT 1", (scope,))
         return rows[0][0] if rows else uuid4().hex
