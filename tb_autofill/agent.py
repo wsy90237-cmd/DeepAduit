@@ -585,6 +585,8 @@ class AgentRuntime:
         spec = self.registry.get(name)
         if spec is None:
             return {"ok": False, "error": "模型请求了未授权的工具"}
+        if spec.kind == "write" and getattr(self, "permissions", None) and not self.permissions.allow("create"):
+            return {"ok": False, "error": "只读模式不能写入文件"}
         if name in self._blocked_tools:
             return {"ok": False, "error": "用户已拒绝该工具；本次运行不再执行，继续重复调用会消耗预算并可能结束运行"}
         summary = _spec_summary(spec, arguments)

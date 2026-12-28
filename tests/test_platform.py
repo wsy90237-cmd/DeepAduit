@@ -37,3 +37,17 @@ class PlatformTests(unittest.TestCase):
             db.preference("a","",db.preferences("a")[0][0])
             self.assertFalse(db.preferences("a"))
             self.assertEqual(db.latest("a"),"1")
+
+    def test_permissions(self):
+        from tb_autofill.permissions import Permissions
+        p = Permissions()
+        self.assertTrue(p.allow("create"))
+        self.assertFalse(p.allow("move"))
+        p.select("只读")
+        self.assertFalse(p.allow("create"))
+        self.assertFalse(p.allow("script", "test", lambda msg: True))
+        p.select("高度自主")
+        self.assertTrue(p.allow("move"))
+        self.assertFalse(p.allow("remote"))
+        self.assertFalse(p.allow("overwrite"))
+        self.assertFalse(p.allow("unknown"))

@@ -20,7 +20,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, ttk
 
-from . import conversation, memory_store
+from . import conversation, memory_store, permissions
 from . import agent as agent_module
 from . import agent_checkpoints, agent_paths, agent_tools, ai, audit_index, brand, fields, layout, settings, theme, workspace
 from . import dialogs as messagebox
@@ -287,6 +287,20 @@ def build(app):
     if getattr(store, "path", None):
         ttk.Button(buttons, text="记忆", width=5, command=lambda: memory_store.manage(app)).pack(side="left")
 
+    app.assistant_permissions = permissions.Permissions()
+    modes = ttk.Combobox(buttons, width=8, state="readonly", values=permissions.MODES)
+    modes.set("标准")
+    modes.pack(side="left", padx=2)
+    app.permission_picker = modes
+
+    def change_mode(event):
+        if app.busy or app.agent_running or app.agent_prompt_active:
+            modes.set(app.assistant_permissions.mode)
+            _append_message(app, "sys", "请先停止当前任务，再切换权限。")
+            return
+        app.assistant_permissions.select(modes.get())
+    modes.bind("<<ComboboxSelected>>", change_mode)
+
     def toggle_preview():
         if app.agent_send_preview.winfo_manager():
             app.agent_send_preview.grid_remove()
@@ -549,6 +563,8 @@ def _tick(app, runtime):
 
 
 def reexport(app):
+    if not permissions.policy(app).allow("create"):
+        return _append_message(app, "warning", "只读模式下不能生成文件或续跑写入任务。")
     """只重新导出已准备好的底稿：沿用上次的草稿文字，不再调用模型。"""
     context = getattr(app, "agent_context", None)
     pending = _missing_workpapers(context)
@@ -583,6 +599,8 @@ def reexport(app):
 
 
 def _run_reexport(app, context, jobs):
+    if not permissions.policy(app).allow("create"):
+        return _append_message(app, "warning", "只读模式下不能生成文件或续跑写入任务。")
     if not jobs or app.agent_running or app.busy or app.agent_context is not context:
         return
     app.agent_running = True
@@ -1308,6 +1326,8 @@ def _paper_status(app, snapshot, count, pending, folder, highlights, review_item
 
 
 def _annual_trial(app, source, choices, *, client=None, origin="本地建议"):
+    if not permissions.policy(app).allow("create"):
+        return _append_message(app, "warning", "只读模式下不能生成文件或续跑写入任务。")
     """独立试跑不激活账套，不继承已打开项目的模板、签名或模型授权。"""
     from . import audit_job, ledger_chat
     revision = app._context_revision
@@ -1398,6 +1418,8 @@ def _trial_reply(snapshot, data, count, pending, highlights):
 
 
 def _dxn_trial(app, subject, install, kinds, *, only_letters=False, local=False, expected=None):
+    if not permissions.policy(app).allow("create"):
+        return _append_message(app, "warning", "只读模式下不能生成文件或续跑写入任务。")
     from . import audit_job, dxn, ledger_chat
     if not only_letters and subject.month != 12:
         return ledger_chat._error(app, "年度底稿需要 12 月账套，请指定年度和 12 月。")
@@ -1468,6 +1490,8 @@ def _dxn_trial(app, subject, install, kinds, *, only_letters=False, local=False,
 
 
 def _annual_job(app, *, authorized=False, approved_client=None, letters=None):
+    if not permissions.policy(app).allow("create"):
+        return _append_message(app, "warning", "只读模式下不能生成文件或续跑写入任务。")
     from . import audit_job, excel_source, ledger_chat
     subject = app.loaded_subject
     if app.busy or app.agent_running or app.agent_prompt_active is not None:
@@ -1556,6 +1580,8 @@ def _letter_request(text):
 
 
 def _generate_letters(app, kinds, snapshot=None, *, data=None, review_items=(), paper_status=""):
+    if not permissions.policy(app).allow("create"):
+        return _append_message(app, "warning", "只读模式下不能生成文件或续跑写入任务。")
     from . import confirmations, ledger_chat
     if snapshot is None:
         trial = getattr(app, "trial_snapshot", None)
@@ -2065,6 +2091,9 @@ def _clear(app):
         from uuid import uuid4
         app.memory_scope = memory_store.scope(app)
         app.memory_thread = uuid4().hex
+    if getattr(app, "permission_picker", None):
+        app.permission_picker.set("标准")
+        app.assistant_permissions.select("标准")
     app.general_history = []
     app.agent_chat_turns = []
     app.agent_chat.configure(state="normal")
@@ -2244,6 +2273,8 @@ def start(app, objective, *, local_output=None, chat_user=""):
         _append_message(app, "warning", str(exc))
         return
     stages, indexes = _infer_request(objective, app.paper_library)
+    if stages and not permissions.policy(app).allow("create"):
+        return _append_message(app, "warning", "当前为只读模式，不能制作或导出文件。")
     if "papers" in stages:
         if not indexes:
             _ask_paper_intent(app, (_conversation_key(app), objective, (), "which"),
@@ -2404,6 +2435,8 @@ def _present_pending(app, path, record):
 
 
 def _resume_pending(app, path, record, answer):
+    if not permissions.policy(app).allow("create"):
+        return _append_message(app, "warning", "只读模式下不能生成文件或续跑写入任务。")
     if app.busy or app.agent_running:
         return
     identity, config = record["identity"], record["config"]
@@ -2528,6 +2561,7 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
         export_checkpoint=checkpoint_export if continuation else None, chat_turns=chat_turns,
         archived=bool(getattr(app.store, "path", None)),
         preflight=(lambda: agent_tools.check_template_identity(context)) if "tb" in scope and stages else None)
+    runtime.permissions = permissions.policy(app)
     app.agent_runtime = runtime
     app.agent_run_id = run_id
     _set_run_record(app, None)
