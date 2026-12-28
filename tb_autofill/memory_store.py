@@ -29,6 +29,8 @@ class Archive:
                 CREATE TABLE IF NOT EXISTS turns(
                     id INTEGER PRIMARY KEY, scope TEXT, thread TEXT, question TEXT, reply TEXT);
                 CREATE INDEX IF NOT EXISTS chats ON turns(scope, thread, id);
+                CREATE TABLE IF NOT EXISTS destinations(
+                    scope TEXT, thread TEXT, url TEXT, PRIMARY KEY(scope, thread));
                 CREATE TABLE IF NOT EXISTS prefs(
                     id INTEGER PRIMARY KEY, scope TEXT, value TEXT, UNIQUE(scope, value));
             """)
@@ -41,7 +43,13 @@ class Archive:
         rows = self.sql("SELECT thread FROM turns WHERE scope=? ORDER BY id DESC LIMIT 1", (scope,))
         return rows[0][0] if rows else uuid4().hex
 
-    def save(self, scope, thread, question, reply):
+    def destination(self, scope, thread):
+        rows = self.sql("SELECT url FROM destinations WHERE scope=? AND thread=?", (scope, thread))
+        return rows[0][0] if rows else ""
+
+    def save(self, scope, thread, question, reply, destination=""):
+        if destination:
+            self.sql("INSERT OR REPLACE INTO destinations VALUES(?,?,?)", (scope, thread, destination))
         self.sql("INSERT INTO turns(scope,thread,question,reply) VALUES(?,?,?,?)",
                  (scope, thread, question, reply))
         for matched in re.finditer(r"(?:以后|今后|下次|记住[，：: ]*)([^。！？\n]{2,100})", question):

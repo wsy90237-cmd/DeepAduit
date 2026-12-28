@@ -133,9 +133,16 @@ class _MessageBox(tk.Toplevel):
         self.badge.pack(side="left", padx=(0, 10))
         tk.Label(head, text=title or "", bg=surface, fg=theme.INK,
                  font=(theme.FAMILY["body"], 11, "bold"), anchor="w").pack(side="left")
-        self.text = tk.Label(outer, text=message, bg=surface, fg=theme.INK_SOFT,
-                             font=(theme.FAMILY["body"], 10), justify="left", anchor="w",
-                             wraplength=theme.px(self, 420))
+        if len(str(message)) > 350 or str(message).count("\n") > 8:
+            from tkinter.scrolledtext import ScrolledText
+            self.text = ScrolledText(outer, width=60, height=14, relief="flat", wrap="char",
+                                     font=(theme.FAMILY["body"], 10), bg=surface, fg=theme.INK_SOFT)
+            self.text.insert("1.0", message)
+            self.text.configure(state="disabled")
+        else:
+            self.text = tk.Label(outer, text=message, bg=surface, fg=theme.INK_SOFT,
+                                 font=(theme.FAMILY["body"], 10), justify="left", anchor="w",
+                                 wraplength=theme.px(self, 420))
         self.text.pack(fill="both", expand=True, pady=(10, 0))
 
         actions = tk.Frame(outer, bg=surface)

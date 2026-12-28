@@ -22,6 +22,26 @@ def github(url):
 
 
 def compute(code, values):
+    import subprocess
+    import sys
+    from pathlib import Path
+    if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        raise PermissionError("当前发行环境没有受限计算工作进程。")
+    if not isinstance(values, list) or len(code) > 16384 or len(values) > 32:
+        raise ValueError("计算输入超限。")
+    process = subprocess.run(
+        [sys.executable, "-I", "-B", "-c",
+         "import sys,json;sys.path.insert(0,sys.argv[1]);"
+         "from tb_autofill.extensions import _compute;print(_compute(*json.load(sys.stdin)))",
+         str(Path(__file__).resolve().parents[1])],
+        input=json.dumps([code, values]), text=True, capture_output=True, timeout=8,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if process.returncode:
+        raise ValueError("计算未完成，请检查整数模块、资源限制与 wasmtime 环境。")
+    return process.stdout.strip()
+
+
+def _compute(code, values):
     import wasmtime as w
     if len(code) > 16384 or len(values) > 32 or not all(type(v) is int for v in values):
         raise ValueError("仅支持小型整数计算模块。")

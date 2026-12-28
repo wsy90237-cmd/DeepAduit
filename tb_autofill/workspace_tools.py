@@ -10,6 +10,7 @@ from . import ai, office, permissions
 
 ACTIONS = {
     "list": "列出工作目录文件", "read": "读取文件节选", "create": "新建文档并回读",
+    "organize": "复制文件到按月份命名的文件夹，data 传 YYYY-MM",
     "copy": "复制文件", "calculate": "计算算术表达式", "search": "在浏览器打开 Bing 搜索",
     "web": "name 为 HTTPS 链接，读取网页。data 可传标签到值的 JSON 对象预填表单，不提交",
     "window": "name 为完整 Windows 窗口标题，data 为 maximize/restore/minimize",
@@ -42,6 +43,16 @@ def execute(root, policy, confirm, action, name="", data=None):
         raise PermissionError
     if action == "create":
         return "已创建 " + name + "，回读节选\n" + office.create(p, data)
+    if action == "organize":
+        import re
+        if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", data) or p.stat().st_size > office.MAX_BYTES:
+            raise ValueError("请提供正确月份及不超过 16 MB 的文件。")
+        folder = root/data
+        folder.mkdir(exist_ok=True)
+        dest = office.target(folder, name)
+        with p.open("rb") as src, dest.open("xb") as out:
+            out.write(src.read())
+        return "已复制到 " + data + "/" + name
     if action == "copy":
         dest = office.target(root, data)
         if dest.suffix.lower() != p.suffix.lower() or p.stat().st_size > office.MAX_BYTES:
@@ -85,6 +96,8 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None):
                     result = extension.call(action, name, data, confirm, policy)
                 else:
                     result = execute(root, policy, confirm, action, name, json.loads(data) if action == "create" else data)
+                if action == "organize":
+                    outputs.append("\n"+result)
                 if action in ("create", "copy"):
                     outputs.append("\n已写入 " + (name if action == "create" else data))
             except FileExistsError:

@@ -121,3 +121,23 @@ class PlatformTests(unittest.TestCase):
                 computer.public_url(url)
         with self.assertRaises(PermissionError):
             computer.web("web","https://example.com","",Permissions(),lambda msg: False)
+
+    def test_office_loop_previews_before_upload(self):
+        from threading import Event
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from tb_autofill.permissions import Permissions
+        from tb_autofill.workspace_tools import run
+        calls = []
+        class Client:
+            base_url, model = "https://model.invalid", "demo"
+            def chat_tools(self, messages, tools):
+                calls.append(len(messages))
+                return {"message":{"role":"assistant"}, "tool_calls":[
+                    {"id":"1","arguments":{"action":"read","name":"note.txt"}}]}
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve()
+            (path/"note.txt").write_text("synthetic",encoding="utf8")
+            result = run(Client(),[{}],path,Permissions(),lambda msg: False,Event())
+            self.assertEqual(calls,[1])
+            self.assertIn("未发送", result)

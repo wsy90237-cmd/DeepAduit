@@ -274,6 +274,7 @@ def build(app):
         current = store.data.get("model", settings.MODELS[0])
         picker = ttk.Combobox(toolbar, width=15, state="readonly",
                               values=tuple(dict.fromkeys((current, *settings.MODELS))))
+        app.assistant_model_picker = picker
         picker.set(current)
         picker.pack(side="left", padx=3)
 
@@ -312,6 +313,7 @@ def build(app):
             app.office_btn.configure(text="办公")
         else:
             workspace_tools.select(app)
+        _refresh_send_preview(app, app.loaded_subject)
     app.office_btn = ttk.Button(toolbar, text="办公", width=8, command=select_office)
     app.office_btn.pack(side="left")
 
@@ -1186,11 +1188,11 @@ def _chat_history_for(app, key):
     return app.agent_chat_turns
 
 
-def _remember_chat_turn(app, user, assistant, key=""):
+def _remember_chat_turn(app, user, assistant, key="", destination=""):
     if getattr(getattr(app, "store", None), "path", None):
         db, scope, thread = memory_store.current(app)
         db.save(scope, thread, agent_module.clean_chat_text(user, key),
-                agent_module.clean_chat_text(assistant, key))
+                agent_module.clean_chat_text(assistant, key), destination)
     user = agent_module.clean_chat_text(user, key)[:agent_module.MAX_CHAT_MESSAGE_CHARS]
     assistant = agent_module.clean_chat_text(assistant, key)[:agent_module.MAX_CHAT_MESSAGE_CHARS]
     if user and assistant:
@@ -1659,6 +1661,8 @@ def _general_chat(app, text):
         preview += f"\n本轮可操作目录 {root}。工具结果发送前另行确认。"
         app.office_root = None
         app.office_btn.configure(text="办公")
+    if archive and history and key != "general":
+        preview += "\n包含本项目历史，可能涉及客户和金额。"
     if not messagebox.askyesno("发送给模型", preview, parent=app):
         return _append_message(app, "agent", "已取消，消息未发送。")
     cancelled = app.general_cancel = threading.Event()
@@ -1676,8 +1680,9 @@ def _general_chat(app, text):
         if archive:
             if memory_store.scope(app) != key:
                 return _append_message(app, "warning", "项目已切换，旧回复已丢弃。")
-            db.save(key, thread, messages[-1]["content"], reply)
-        app.general_history = [*history, messages[-1], {"role": "assistant", "content": reply}]
+            db.save(key, thread, messages[-1]["content"], reply, client.base_url)
+        if not archive:
+            app.general_history = [*history, messages[-1], {"role": "assistant", "content": reply}]
         _append_message(app, "agent", reply)
 
     def work():
@@ -2223,6 +2228,12 @@ def refresh(app):
     if not hasattr(app, "agent_context_var"):
         return
     subject = getattr(app, "loaded_subject", None)
+    if hasattr(app, "assistant_model_picker") and getattr(app, "store", None):
+        picker = app.assistant_model_picker
+        current = app.store.data.get("model", settings.MODELS[0])
+        if picker.get() != current:
+            picker.configure(values=tuple(dict.fromkeys((current, *picker.cget("values")))))
+            picker.set(current)
     if hasattr(app, "agent_intro"):
         _refresh_shortcuts(app)
         app.chat_title.configure(text=f"{subject.name[:20]}  ·  {subject.year}.{subject.month:02d}"
@@ -2554,6 +2565,16 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
         _append_message(app, "warning", evidence_gap)
     if "tb" not in scope:
         context.template_path, context.scan, context.results = "", None, []
+    if not continuation and getattr(app.store, "path", None):
+        db, project, thread = memory_store.current(app)
+        history = db.context(project, thread, objective)
+        archived_turns = [(q["content"], a["content"]) for q,a in zip(history[::2], history[1::2])]
+        if archived_turns and db.destination(project, thread) != client.base_url:
+            if not messagebox.askyesno("确认项目历史发送范围",
+                    f"{client.base_url} · {client.model}\n本轮将携带 {len(archived_turns)} 轮项目对话，可能含客户和金额。", parent=app):
+                return _append_message(app, "sys", "未发送历史记录，已取消。")
+    else:
+        archived_turns = None
     app.agent_context = context
     app.agent_result = None
     app.agent_events = []
@@ -2593,10 +2614,8 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
         agent_checkpoints.track_export(checkpoint, checkpoint_record, context, exports, key, phase, target)
 
     chat_turns = () if continuation else _chat_history_for(app, (snapshot.subject, snapshot.app_revision))
-    if not continuation and getattr(app.store, "path", None):
-        db, project, thread = memory_store.current(app)
-        history = db.context(project, thread, objective)
-        chat_turns = [(q["content"], a["content"]) for q,a in zip(history[::2], history[1::2])]
+    if archived_turns is not None:
+        chat_turns = archived_turns
     runtime = agent_module.AgentRuntime(
         client, agent_tools.build_registry(include_papers="papers" in stages,
                                            include_tb="tb" in scope, write_tb="tb" in stages), context,
@@ -2870,7 +2889,8 @@ def _finish(app, runtime, result, context, config, run_id, audit_errors=(), *, c
     if summary:
         _append_message(app, "agent", summary)
         if chat_user and result.status in {"done", "partial"}:
-            _remember_chat_turn(app, chat_user, summary, getattr(runtime.client, "key", ""))
+            _remember_chat_turn(app, chat_user, summary, getattr(runtime.client, "key", ""),
+                                getattr(runtime.client, "base_url", ""))
     _show_delivery(app, len(result.artifacts))
     if not record and record_error:
         _append_message(app, "warning", record_error)

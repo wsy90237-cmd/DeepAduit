@@ -3,6 +3,7 @@ import ast
 import io
 import math
 import operator
+import os
 import re
 from pathlib import Path
 from zipfile import ZipFile
@@ -14,7 +15,7 @@ MAX_BYTES = 16 * 1024 * 1024
 def target(root, name):
     if (not isinstance(name, str) or not name or len(name) > 160 or
             re.search(r'[/\\:<>"|?*\x00-\x1f]', name) or name != name.strip(" .") or
-            Path(name).is_reserved() or Path(name).suffix.lower() not in FORMATS):
+            (os.path.isreserved(name) if hasattr(os.path, "isreserved") else Path(name).is_reserved()) or Path(name).suffix.lower() not in FORMATS):
         raise ValueError("请使用工作目录内的普通 Office 文件名。")
     p = root / name
     if root.is_symlink() or root.resolve() != root or p.is_symlink() or p.resolve().parent != root:
