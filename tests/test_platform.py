@@ -20,3 +20,20 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(client.general_chat(conversation.messages("你好", [], client.key)), "好呀")
         self.assertEqual(seen[0]["model"], "chosen")
         self.assertNotIn("甲", str(seen))
+
+    def test_archive(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from tb_autofill.memory_store import Archive
+        with TemporaryDirectory() as tmp:
+            db = Archive(Path(tmp)/"history.db")
+            db.save("a","1","以后回复简短一点","好")
+            db.save("a","1","更正，只取期末","好")
+            for i in range(10):
+                db.save("a","1","测试", "x"*200)
+            self.assertIn("只取期末", str(db.context("a","1","继续",1800)))
+            self.assertFalse(db.search("b","1"))
+            self.assertEqual(len(db.search("a","1","期末")),1)
+            db.preference("a","",db.preferences("a")[0][0])
+            self.assertFalse(db.preferences("a"))
+            self.assertEqual(db.latest("a"),"1")

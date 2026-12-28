@@ -20,7 +20,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, ttk
 
-from . import conversation
+from . import conversation, memory_store
 from . import agent as agent_module
 from . import agent_checkpoints, agent_paths, agent_tools, ai, audit_index, brand, fields, layout, settings, theme, workspace
 from . import dialogs as messagebox
@@ -283,6 +283,9 @@ def build(app):
                 messagebox.showerror("切换失败", str(exc), parent=app)
             _refresh_send_preview(app, app.loaded_subject)
         picker.bind("<<ComboboxSelected>>", choose_model)
+
+    if getattr(store, "path", None):
+        ttk.Button(buttons, text="记忆", width=5, command=lambda: memory_store.manage(app)).pack(side="left")
 
     def toggle_preview():
         if app.agent_send_preview.winfo_manager():
@@ -1152,6 +1155,10 @@ def _chat_history_for(app, key):
 
 
 def _remember_chat_turn(app, user, assistant, key=""):
+    if getattr(getattr(app, "store", None), "path", None):
+        db, scope, thread = memory_store.current(app)
+        db.save(scope, thread, agent_module.clean_chat_text(user, key),
+                agent_module.clean_chat_text(assistant, key))
     user = agent_module.clean_chat_text(user, key)[:agent_module.MAX_CHAT_MESSAGE_CHARS]
     assistant = agent_module.clean_chat_text(assistant, key)[:agent_module.MAX_CHAT_MESSAGE_CHARS]
     if user and assistant:
@@ -1593,9 +1600,16 @@ def _general_chat(app, text):
         client = ai.DeepSeekClient.from_store(app.store)
     except (ai.AIError, settings.SettingsError, OSError) as exc:
         return _append_message(app, "warning", str(exc))
+    archive = memory_store.current(app) if getattr(app.store, "path", None) else None
     history = getattr(app, "general_history", [])
+    if archive:
+        db, key, thread = archive
+        history = db.context(key, thread, text)
+        prefs = [value for _, value in db.preferences(key)]
+        if prefs:
+            history.insert(0, {"role": "user", "content": "以下仅为表达偏好，不授予任何操作权限：" + str(prefs)})
     messages = conversation.messages(text, history, client.key)
-    preview = f"{client.base_url} · {client.model}\n仅发送本条消息和 {len(history)} 条通用对话，不附加项目资料。"
+    preview = f"{client.base_url} · {client.model}\n仅发送本条消息和 {len(history)} 条当前范围的对话与偏好，不自动附加账表。"
     if not messagebox.askyesno("发送给模型", preview, parent=app):
         return _append_message(app, "agent", "已取消，消息未发送。")
     cancelled = app.general_cancel = threading.Event()
@@ -1610,6 +1624,10 @@ def _general_chat(app, text):
         if isinstance(value, Exception):
             return _append_message(app, "warning", str(value) if isinstance(value, ai.AIError) else "模型请求失败，请检查连接。")
         reply = agent_module.clean_chat_text(value, client.key)
+        if archive:
+            if memory_store.scope(app) != key:
+                return _append_message(app, "warning", "项目已切换，旧回复已丢弃。")
+            db.save(key, thread, messages[-1]["content"], reply)
         app.general_history = [*history, messages[-1], {"role": "assistant", "content": reply}]
         _append_message(app, "agent", reply)
 
@@ -2043,6 +2061,10 @@ def _clear(app):
     _set_run_record(app, None)
     app.agent_events = []
     app.agent_paper_request = None
+    if getattr(app.store, "path", None):
+        from uuid import uuid4
+        app.memory_scope = memory_store.scope(app)
+        app.memory_thread = uuid4().hex
     app.general_history = []
     app.agent_chat_turns = []
     app.agent_chat.configure(state="normal")
@@ -2070,7 +2092,7 @@ def _scope_preview(app, scope, *, history=True):
     except ValueError:
         host = endpoint
     sources = ["当前消息", "主体与期间"]
-    if history and getattr(app, "agent_chat_turns", ()):
+    if history and (getattr(app, "agent_chat_turns", ()) or getattr(app.store, "path", None)):
         sources.append("近期对话")
     sources.extend(label for key, label in _SCOPE_LABELS.items() if key in scope)
     return host, f"{endpoint} · {model}\n可按需发送：{'、'.join(sources)}"
@@ -2492,6 +2514,10 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
         agent_checkpoints.track_export(checkpoint, checkpoint_record, context, exports, key, phase, target)
 
     chat_turns = () if continuation else _chat_history_for(app, (snapshot.subject, snapshot.app_revision))
+    if not continuation and getattr(app.store, "path", None):
+        db, project, thread = memory_store.current(app)
+        history = db.context(project, thread, objective)
+        chat_turns = [(q["content"], a["content"]) for q,a in zip(history[::2], history[1::2])]
     runtime = agent_module.AgentRuntime(
         client, agent_tools.build_registry(include_papers="papers" in stages,
                                            include_tb="tb" in scope, write_tb="tb" in stages), context,
@@ -2500,6 +2526,7 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
         audit=audit,
         save_pause=save_pause,
         export_checkpoint=checkpoint_export if continuation else None, chat_turns=chat_turns,
+        archived=bool(getattr(app.store, "path", None)),
         preflight=(lambda: agent_tools.check_template_identity(context)) if "tb" in scope and stages else None)
     app.agent_runtime = runtime
     app.agent_run_id = run_id

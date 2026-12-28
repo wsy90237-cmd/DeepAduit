@@ -476,7 +476,7 @@ class AgentRuntime:
                  approve: Callable[[ApprovalRequest], ApprovalDecision] | None = None,
                  ask_user: Callable[[str, tuple], str] | None = None,
                  audit: Callable[[str, dict], None] | None = None,
-                 save_pause=None, preflight=None, export_checkpoint=None, chat_turns=()):
+                 save_pause=None, preflight=None, export_checkpoint=None, chat_turns=(), archived=False):
         self.client = client
         self.registry = registry
         self.context = context
@@ -497,7 +497,8 @@ class AgentRuntime:
         self._auto_write = {}
         self._approved_path = ""
         self._failures = {}
-        self._chat_turns = tuple(chat_turns)[-MAX_CHAT_TURNS:]
+        self._chat_turns = tuple(chat_turns) if archived else tuple(chat_turns)[-MAX_CHAT_TURNS:]
+        self._message_limit = 12000 if archived else MAX_CHAT_MESSAGE_CHARS
         if context.scope_approver is None:
             context.scope_approver = self._approve_scope
         self._messages = []
@@ -724,7 +725,7 @@ class AgentRuntime:
             "10. 能直接回答的问题直接用正文回答，不调用工具或 finish；审计事实缺失时才查询。"
             "调用工具时直接发工具调用，不写开场白、行动预告或重复自我介绍。\n"
             "11. 先给直接答案，再补上对用户有用的依据。简单问题用一小段回答。"
-            "问候、致谢和闲聊用一句自然回应；用户没问项目状态时，不复述主体、期间或科目数量。"
+            "按上下文自然回应，避免重复套话；用户没问项目状态时，不复述主体、期间或科目数量。"
             "面向用户只说审计动作和结果，不出现工具名、调用步骤、阶段编号或内部状态。"
             "复杂审计回复用短段落，必要时用 Markdown 小标题、列表或少量加粗。"
             "先说最影响判断的一两点，紧接着给可回查的依据，如科目编码、凭证行或单元格。"
@@ -997,8 +998,8 @@ class AgentRuntime:
         messages = [{"role": "system", "content": self._system_prompt()}]
         key = getattr(self.client, "key", "")
         for user, assistant in self._chat_turns:
-            user = clean_chat_text(user, key)[:MAX_CHAT_MESSAGE_CHARS]
-            assistant = clean_chat_text(assistant, key)[:MAX_CHAT_MESSAGE_CHARS]
+            user = clean_chat_text(user, key)[:self._message_limit]
+            assistant = clean_chat_text(assistant, key)[:self._message_limit]
             if user and assistant:
                 messages.extend(({"role": "user", "content": user},
                                  {"role": "assistant", "content": assistant}))
