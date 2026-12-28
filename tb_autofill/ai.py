@@ -414,6 +414,20 @@ class DeepSeekClient:
             raise AIError("AI 返回未通过本地校验，未采纳任何建议。") from None
 
 
+    def general_chat(self, messages):
+        response = self._request("/chat/completions", {
+            "model": self.model, "messages": messages, "stream": False,
+            "temperature": 0.65, "max_tokens": 2048,
+        })
+        try:
+            choice = response["choices"][0]
+            reply = choice["message"]["content"]
+            if choice.get("finish_reason") == "stop" and isinstance(reply, str) and reply.strip():
+                return reply.strip()
+        except (KeyError, IndexError, TypeError):
+            pass
+        raise AIError("回复不完整，请缩短问题或检查模型配置。")
+
     def converse(self, question, history=None, context=None):
         """审计专属对话：只回答审计域问题，并给出「改动提案」。
 

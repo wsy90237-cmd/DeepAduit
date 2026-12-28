@@ -579,11 +579,14 @@ class AgentUiSmokeTests(unittest.TestCase):
         app.agent_input.insert("1.0", "你好")
         app.update()
         self.assertEqual(int(app.agent_input.cget("height")), 2)
-        self.assertIn("本地处理", app.agent_scope_btn.cget("text"))
-        with patch.object(agent_ui, "start") as start:
+        self.assertIn("通用对话", app.agent_scope_btn.cget("text"))
+        with patch.object(agent_ui, "start") as start, patch.object(
+                agent_ui.messagebox, "askyesno", return_value=True), patch.object(
+                agent_ui.ai.DeepSeekClient, "general_chat", return_value="今天过得怎么样？"), patch.object(
+                app, "_async", lambda title, work, done, **kw: done(work())):
             app.agent_start_btn.invoke()
         start.assert_not_called()
-        self.assertEqual(app.agent_chat.get("1.0", "end").strip(), "你好。今天想先核对哪一项？")
+        self.assertEqual(app.agent_chat.get("1.0", "end").strip(), "今天过得怎么样？")
         app.update()
         self.assertFalse(app.agent_shortcuts.winfo_ismapped())
         active_top = app.agent_composer.winfo_rooty()
@@ -613,6 +616,7 @@ class AgentUiSmokeTests(unittest.TestCase):
 
         app.rows = []
         app.loaded_subject = None
+        app.store.data["ai_enabled"] = False
         app.agent_input.insert("1.0", "你是谁？")
         with patch.object(agent_ui, "start") as start:
             app.agent_start_btn.invoke()

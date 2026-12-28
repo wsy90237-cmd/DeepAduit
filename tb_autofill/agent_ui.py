@@ -20,6 +20,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, ttk
 
+from . import conversation
 from . import agent as agent_module
 from . import agent_checkpoints, agent_paths, agent_tools, ai, audit_index, brand, fields, layout, settings, theme, workspace
 from . import dialogs as messagebox
@@ -217,7 +218,7 @@ def build(app):
                               highlightthickness=0, insertbackground=TX)
     app.agent_input.grid(row=0, column=0, sticky="ew")
     app.agent_input.bind("<Return>", _on_send_key)
-    app.agent_input_hint = tk.Label(editor, text=f"想让 {brand.AGENT_NAME} 核对什么？", bg=CARD,
+    app.agent_input_hint = tk.Label(editor, text=f"想和 {brand.AGENT_NAME} 聊点什么？", bg=CARD,
                                     fg=SEC, font=theme.font(11), cursor="xterm", bd=0, padx=0, pady=0)
     app.agent_input_hint.bind("<Button-1>", lambda _event: app.agent_input.focus_set())
 
@@ -265,6 +266,23 @@ def build(app):
     buttons.grid(row=2, column=0, sticky="ew", pady=(3, 0))
     theme.Action(buttons, "", lambda: ledger_chat.browse(app), icon="plus",
                  quiet=True).pack(side="left", padx=(0, 6))
+
+    store = getattr(app, "store", None)
+    if store:
+        current = store.data.get("model", settings.MODELS[0])
+        picker = ttk.Combobox(buttons, width=15, state="readonly",
+                              values=tuple(dict.fromkeys((current, *settings.MODELS))))
+        picker.set(current)
+        picker.pack(side="left", padx=3)
+
+        def choose_model(event):
+            try:
+                store.save_model(picker.get())
+            except (settings.SettingsError, OSError) as exc:
+                picker.set(store.data["model"])
+                messagebox.showerror("切换失败", str(exc), parent=app)
+            _refresh_send_preview(app, app.loaded_subject)
+        picker.bind("<<ComboboxSelected>>", choose_model)
 
     def toggle_preview():
         if app.agent_send_preview.winfo_manager():
@@ -1237,6 +1255,8 @@ def _social_reply(app, text):
                     r"进度(?:怎么样|如何|到哪了)?|好了吗|好了没|[忙做查跑]完了吗|"
                     r"还在吗|在吗|卡住了吗|还要多久|下一步)[呀啊呢嘛]?", re.sub(r"\s+", "", phrase)):
         return _status_reply(app)
+    if not (app.busy or app.agent_running or getattr(app, "agent_prompt_active", None)) and conversation.general(app, text):
+        return ""
     if re.fullmatch(r"(?:请问\s*)?你(?:是\s*(?:谁|什么)|叫什么)(?:[呀啊呢吗])?", phrase):
         return f"我是 **{brand.AGENT_NAME}**，你的审计助手。"
     if re.fullmatch(r"你好[呀啊哇]?|您好|你好呀\s*attesta|嗨|哈[喽啰]|hi|hello|早上好|下午好|晚上好", phrase):
@@ -1568,6 +1588,34 @@ def _generate_letters(app, kinds, snapshot=None, *, data=None, review_items=(), 
     app._async("正在复核明细与余额…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
 
 
+def _general_chat(app, text):
+    try:
+        client = ai.DeepSeekClient.from_store(app.store)
+    except (ai.AIError, settings.SettingsError, OSError) as exc:
+        return _append_message(app, "warning", str(exc))
+    history = getattr(app, "general_history", [])
+    messages = conversation.messages(text, history, client.key)
+    preview = f"{client.base_url} · {client.model}\n仅发送本条消息和 {len(history)} 条通用对话，不附加项目资料。"
+    if not messagebox.askyesno("发送给模型", preview, parent=app):
+        return _append_message(app, "agent", "已取消，消息未发送。")
+    cancelled = app.general_cancel = threading.Event()
+    app.agent_stop_btn.pack(side="right")
+    app.agent_stop_btn.configure(state="normal")
+
+    def finish(value):
+        app.general_cancel = None
+        app.agent_stop_btn.pack_forget()
+        if cancelled.is_set():
+            return _append_message(app, "agent", "已停止接收回复。")
+        if isinstance(value, Exception):
+            return _append_message(app, "warning", str(value) if isinstance(value, ai.AIError) else "模型请求失败，请检查连接。")
+        reply = agent_module.clean_chat_text(value, client.key)
+        app.general_history = [*history, messages[-1], {"role": "assistant", "content": reply}]
+        _append_message(app, "agent", reply)
+
+    app._async("正在回复…", lambda: client.general_chat(messages), finish, guard_context=False, on_error=finish)
+
+
 def _send(app):
     text = app.agent_input.get("1.0", "end").strip()
     if not text:
@@ -1637,6 +1685,8 @@ def _send(app):
     if local:
         ledger_chat.start(app, *local)
         return
+    if conversation.general(app, text) and not _local_only(text):
+        return _general_chat(app, text)
     if not app.rows or app.loaded_subject is None:
         _append_message(app, "agent", "拖入科目余额表就能开始。也可以说「读取桌面上的余额表」或「账套在鼎信诺里」。")
         return
@@ -1993,6 +2043,7 @@ def _clear(app):
     _set_run_record(app, None)
     app.agent_events = []
     app.agent_paper_request = None
+    app.general_history = []
     app.agent_chat_turns = []
     app.agent_chat.configure(state="normal")
     app.agent_chat.delete("1.0", "end")
@@ -2051,6 +2102,9 @@ def _refresh_send_preview(app, subject):
         label, description = "本地处理", "只在本机查找账套和匹配模板，路径及回复不会发送给模型。"
     elif _social_reply(app, draft):
         label, description = "本地处理", "这条消息在本机回复。"
+    elif draft and conversation.general(app, draft) and not _local_only(draft):
+        label = "通用对话 · 发送范围"
+        description = f"{store.data.get('base_url', settings.DEFAULT_BASE_URL)} · {store.data['model']}，仅发送对话，不自动附带项目。"
     elif subject is None or not getattr(app, "rows", None):
         label, description = "本地处理", "拖入文件即可在本机识别并匹配，点击左侧加号也可选择文件。"
     elif not store or not store.has_key or not store.data.get("ai_enabled"):
@@ -2493,6 +2547,9 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
 
 
 def stop(app):
+    if getattr(app, "general_cancel", None):
+        app.general_cancel.set()
+        return
     runtime = getattr(app, "agent_runtime", None)
     if runtime is not None:
         runtime.cancel()
