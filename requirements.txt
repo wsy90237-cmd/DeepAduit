@@ -7,3 +7,6 @@ pypdf>=6,<7
 Pillow>=10,<13
 python-pptx>=1.0,<2
 reportlab>=4,<5
+mcp>=1.26,<2
+wasmtime>=30,<50
+playwright>=1.49,<2

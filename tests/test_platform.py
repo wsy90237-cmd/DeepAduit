@@ -72,3 +72,32 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual(execute(root, Permissions(), None, "calculate", "2*(2+3)"),"10")
             with self.assertRaises(ValueError):
                 execute(root, Permissions(), None, "calculate", "open(1)")
+
+    def test_extensions(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tb_autofill.extensions import Extensions, github
+        from tb_autofill.permissions import Permissions
+        from unittest.mock import patch
+        with TemporaryDirectory() as tmp:
+            db = Extensions(Path(tmp)/"skills.db")
+            text = '---\nname: add\n---\n~~~wat\n(module (func (export "run") (param i32) (result i32) local.get 0 i32.const 1 i32.add))\n~~~'
+            db.install("local", text)
+            asked = []
+            def run():
+                return db.call("skill_add", "", "[3]", lambda msg: not asked.append(msg), Permissions())
+            self.assertEqual(run(),"4")
+            run()
+            self.assertEqual(len(asked),1)
+            db.install("local",text+" changed")
+            run()
+            self.assertEqual(len(asked),2)
+            db.register("test","http://127.0.0.1:8000/mcp")
+            with patch("tb_autofill.extensions.mcp_request") as remote:
+                with self.assertRaises(PermissionError):
+                    db.call("mcp_test","lookup","{}",lambda msg: False,Permissions())
+                remote.assert_not_called()
+                remote.return_value="confirmed"
+                self.assertEqual(db.call("mcp_test","lookup","{}",lambda msg: True,Permissions()),"confirmed")
+            with self.assertRaises(ValueError):
+                github("https://github.com/test/repo/blob/main/SKILL.md")

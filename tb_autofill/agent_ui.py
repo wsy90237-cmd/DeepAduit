@@ -20,7 +20,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, ttk
 
-from . import conversation, memory_store, permissions, workspace_tools
+from . import conversation, memory_store, permissions, workspace_tools, extensions
 from . import agent as agent_module
 from . import agent_checkpoints, agent_paths, agent_tools, ai, audit_index, brand, fields, layout, settings, theme, workspace
 from . import dialogs as messagebox
@@ -300,6 +300,9 @@ def build(app):
             return
         app.assistant_permissions.select(modes.get())
     modes.bind("<<ComboboxSelected>>", change_mode)
+
+    if getattr(store, "path", None):
+        ttk.Button(buttons, text="技能", width=5, command=lambda: extensions.manage(app)).pack(side="left")
 
     def select_office():
         if getattr(app, "office_root", None):
@@ -1646,6 +1649,10 @@ def _general_chat(app, text):
     messages = conversation.messages(text, history, client.key)
     preview = f"{client.base_url} · {client.model}\n仅发送本条消息和 {len(history)} 条当前范围的对话与偏好，不自动附加账表。"
     root = getattr(app, "office_root", None)
+    extension = None
+    if root and getattr(app.store, "path", None):
+        extension = extensions.Extensions(app.store.path.with_name("extensions.sqlite3"))
+        preview += "\n工具名称：" + "、".join(extension.actions)
     if root:
         preview += f"\n本轮可操作目录 {root}。工具结果发送前另行确认。"
         app.office_root = None
@@ -1674,7 +1681,7 @@ def _general_chat(app, text):
     def work():
         if root:
             return workspace_tools.run(client, messages, root, permissions.policy(app),
-                                       lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled)
+                                       lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension)
         return client.general_chat(messages)
     app._async("正在回复…", work, finish, guard_context=False, on_error=finish)
 
