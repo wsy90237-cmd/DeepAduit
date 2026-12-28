@@ -2,15 +2,18 @@
 import json
 import os
 import threading
-import webbrowser
+
 from pathlib import Path
-from urllib.parse import quote
+from . import computer
 
 from . import ai, office, permissions
 
 ACTIONS = {
     "list": "列出工作目录文件", "read": "读取文件节选", "create": "新建文档并回读",
     "copy": "复制文件", "calculate": "计算算术表达式", "search": "在浏览器打开 Bing 搜索",
+    "web": "name 为 HTTPS 链接，读取网页。data 可传标签到值的 JSON 对象预填表单，不提交",
+    "window": "name 为完整 Windows 窗口标题，data 为 maximize/restore/minimize",
+    "wasm": "name 为无导入 WebAssembly 文本模块，导出 run。data 为整数 JSON 数组",
     "open": "用 Windows 默认软件打开工作目录中的文档",
 }
 
@@ -18,11 +21,15 @@ ACTIONS = {
 def execute(root, policy, confirm, action, name="", data=None):
     if action == "calculate":
         return str(office.calculate(name))
-    if action == "search":
-        url = "https://www.bing.com/search?q=" + quote(name, safe="")
-        if policy.allow("remote", "在浏览器中搜索，将查询发送给 Bing\n" + name, confirm):
-            return "已打开搜索页，尚未读取结果。" if webbrowser.open(url) else "浏览器未打开。"
-        raise PermissionError
+    if action in {"search", "web"}:
+        return computer.web(action, name, data, policy, confirm)
+    if action == "window":
+        return computer.window(name, data, policy, confirm)
+    if action == "wasm":
+        from .extensions import compute
+        if not policy.allow("script", "执行受限整数计算，不能访问文件或网络。\n"+name, confirm):
+            raise PermissionError
+        return compute(name, json.loads(data or "[]"))
     if action == "list":
         return "\n".join(p.name for p in root.iterdir() if p.suffix.lower() in office.FORMATS)[:4000]
     p = office.target(root, name)

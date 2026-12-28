@@ -101,3 +101,23 @@ class PlatformTests(unittest.TestCase):
                 self.assertEqual(db.call("mcp_test","lookup","{}",lambda msg: True,Permissions()),"confirmed")
             with self.assertRaises(ValueError):
                 github("https://github.com/test/repo/blob/main/SKILL.md")
+
+    def test_concern(self):
+        from tb_autofill.models import LedgerRow
+        rows = [LedgerRow("1122","应收账款","应收账款",opening=1,ending=3),
+                LedgerRow("112201","甲","应收账款/甲",opening=1,ending=3,level=2)]
+        self.assertIsNone(conversation.concern("不要查应收异常"))
+        answer = conversation.investigate(rows, "应收有点怪")
+        self.assertIn("112201", answer)
+        self.assertIn("+2.00", answer)
+        self.assertIn("无法判断", answer)
+
+    def test_browser_guard(self):
+        from tb_autofill import computer
+        from tb_autofill.permissions import Permissions
+        self.assertEqual(computer.public_url("https://example.com"), "example.com")
+        for url in ("file:///secret", "https://127.0.0.1", "https://a:b@example.com/"):
+            with self.assertRaises(ValueError):
+                computer.public_url(url)
+        with self.assertRaises(PermissionError):
+            computer.web("web","https://example.com","",Permissions(),lambda msg: False)

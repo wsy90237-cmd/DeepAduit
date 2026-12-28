@@ -83,7 +83,7 @@ def _wrap_too_wide(widget, box, width, tolerance):
     if not isinstance(widget, tk.Label):
         return None
     try:
-        wraplength = int(widget.cget("wraplength"))
+        wraplength = int(str(widget.cget("wraplength")))
     except (tk.TclError, ValueError):
         return None
     if wraplength <= 0:
