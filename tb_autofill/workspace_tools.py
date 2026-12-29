@@ -65,7 +65,18 @@ def execute(root, policy, confirm, action, name="", data=None):
     raise PermissionError
 
 
-def summarize(root, name, data, policy, question, cancelled):
+def _stats(sums):
+    """本地核对：最高/最低组与差额，并列时全部列出。"""
+    if not sums:
+        return {}
+    high = max(sums.values())
+    low = min(sums.values())
+    return {"max_groups": [k for k, v in sums.items() if v == high], "max_value": high,
+            "min_groups": [k for k, v in sums.items() if v == low], "min_value": low,
+            "gap": high - low}
+
+
+def summarize(root, name, data, policy, question, cancelled, info=None):
     options = json.loads(data)
     if not isinstance(options, dict) or not all(isinstance(options.get(k), str) for k in ("group", "amount")):
         raise ValueError("请指定分组列和金额列。")
@@ -74,7 +85,20 @@ def summarize(root, name, data, policy, question, cancelled):
     title, count, sums = office.group_sum(source, group, amount, cancelled)
     if all(re.fullmatch(r"(?:0?[1-9]|1[0-2])月", k) for k in sums):
         sums = dict(sorted(sums.items(), key=lambda item: int(item[0][:-1])))
-    result = f"工作表「{title}」共 {count} 行明细，按{group}汇总{amount}，合计 {sum(sums.values()):,}。"
+    total = sum(sums.values())
+    stats = _stats(sums)
+    summary = f"工作表「{title}」共 {count} 行明细，按{group}汇总{amount}，合计 {total:,}。"
+    if stats:
+        if stats["gap"] > 0:
+            summary += (f"最高为{'、'.join(stats['max_groups'])} {stats['max_value']:,}，"
+                        f"最低为{'、'.join(stats['min_groups'])} {stats['min_value']:,}，"
+                        f"相差 {stats['gap']:,}。")
+        else:
+            summary += f"各组金额相同，均为 {stats['max_value']:,}。"
+    record = {"sheet": title, "rows": count, "groups": len(sums), "group_column": group,
+              "amount_column": amount, "total": total, "items": list(sums.items()),
+              "verified": False, "output": None, **stats}
+    result = summary
     output = options.get("output")
     if output:
         if not isinstance(output, str) or not policy.allow("create") or output not in question or not output.lower().endswith(".xlsx"):
@@ -87,10 +111,17 @@ def summarize(root, name, data, policy, question, cancelled):
         if checked_count != len(sums) or checked != sums:
             raise ValueError("新文件已写入但回读不一致，请人工核对。")
         result += f"已生成并回读核对 {output}。"
+        record["verified"] = True
+        record["output"] = str(dest)
+        summary += f"已生成并回读核对 {output}。"
+    record["summary"] = summary
+    if info is not None:
+        info.clear()
+        info.update(record)
     return result + "\n" + "\n".join(f"{k}　{v:,}" for k,v in sums.items()), output
 
 
-def run(client, messages, root, policy, confirm, cancelled, extension=None, attachment=None, created=None, *, style=""):
+def run(client, messages, root, policy, confirm, cancelled, extension=None, attachment=None, created=None, *, style="", results=None):
     actions = dict(ACTIONS)
     question = messages[-1].get("content", "")
     aggregate = (attachment and attachment.suffix.lower() == ".xlsx" and
@@ -148,8 +179,11 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
                 if attachment and action == "create" and (not name or name not in question):
                     raise PermissionError
                 if action == "group_sum":
-                    result, output = summarize(root, name, data, policy, question, cancelled)
+                    info = {}
+                    result, output = summarize(root, name, data, policy, question, cancelled, info=info)
                     aggregated = True
+                    if results is not None and info:
+                        results.append(info)
                     if output:
                         created.append(root/output)
                         outputs.append("\n已写入 " + output)

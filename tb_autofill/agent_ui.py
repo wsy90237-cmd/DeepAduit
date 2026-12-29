@@ -1160,6 +1160,48 @@ def _finish_general_stream(app, session, text, status):
         _append_message(app, "sys", "已中断。")
 
 
+def _show_result_card(app, info):
+    """把本地工具核对过的汇总结果作为结果卡嵌在对话原位；只暴露摘要与已确认存在的文件。"""
+    chat = app.agent_chat
+    if not hasattr(app, "agent_chat"):
+        return None
+    from . import result_card
+    follow = chat.yview()[1] >= 0.999 or getattr(app, "follow_trial", False)
+
+    def open_path(path):
+        target = Path(path)
+        if not target.is_file():
+            return _append_message(app, "warning", "文件已不在原位置，无法打开。")
+        try:
+            os.startfile(str(target))
+        except OSError as exc:
+            messagebox.showerror("无法打开", str(exc), parent=app)
+
+    def open_folder(path):
+        folder = Path(path).parent
+        if not folder.is_dir():
+            return _append_message(app, "warning", "结果文件所在目录已不存在。")
+        try:
+            os.startfile(str(folder))
+        except OSError as exc:
+            messagebox.showerror("无法打开", str(exc), parent=app)
+
+    def use_summary(summary):
+        app.agent_input.delete("1.0", "end")
+        app.agent_input.insert("1.0", summary)
+        _sync_send_state(app)
+        app.agent_input.focus_set()
+
+    card = result_card.ResultCard(chat, info, on_open=open_path, on_folder=open_folder, on_use=use_summary)
+    chat.configure(state="normal")
+    chat.window_create("end", window=card, padx=theme.px(app, 34), pady=theme.px(app, 6))
+    chat.insert("end", "\n", "gap")
+    chat.configure(state="disabled")
+    if follow:
+        _scroll_latest(app)
+    return card
+
+
 def _show_delivery(app, count, *, folder=None, details=(), files=()):
     if not count:
         return
@@ -1985,6 +2027,7 @@ def _general_chat(app, text):
     if not ordinary and not messagebox.askyesno("发送给模型", preview, parent=app):
         return _append_message(app, "agent", "已取消，消息未发送。")
     created = []
+    results = []
     cancelled = app.general_cancel = threading.Event()
     app.agent_stop_btn.pack(side="right")
     app.agent_stop_btn.configure(state="normal")
@@ -2007,13 +2050,15 @@ def _general_chat(app, text):
             if not archive:
                 app.general_history = [*history, messages[-1], {"role": "assistant", "content": reply}]
             _append_message(app, "agent", reply)
-            if created:
+            for info in results:
+                _show_result_card(app, info)
+            if created and not results:
                 _show_delivery(app, len(created), files=created)
 
         def work_tools():
             if root:
                 return workspace_tools.run(client, messages, root, permissions.policy(app),
-                                           lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension, attachment, created, style=style)
+                                           lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension, attachment, created, style=style, results=results)
             return client.general_chat(messages)
         app._async("正在回复…", work_tools, finish_tools, guard_context=False, on_error=finish_tools)
         return
