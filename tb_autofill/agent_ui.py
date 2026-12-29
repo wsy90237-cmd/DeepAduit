@@ -20,7 +20,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, ttk
 
-from . import conversation, memory_store, permissions, workspace_tools, extensions
+from . import conversation, memory_store, permissions, workspace_tools, extensions, taste, taste_ui
 from . import agent as agent_module
 from . import agent_checkpoints, agent_paths, agent_tools, ai, audit_index, brand, fields, layout, settings, theme, workspace
 from . import dialogs as messagebox
@@ -313,6 +313,7 @@ def build(app):
                    ("鼎信诺试跑", lambda: suggest(app, "读取鼎信诺账套，用DeepSeek试跑全套底稿，生成银行和往来询证函，负数客商重分类"))]
         if getattr(store, "path", None):
             actions.extend([("", None), ("记忆与原文", lambda: memory_store.manage(app)),
+                            ("回答盲选", lambda: taste_ui.show(app)),
                             ("技能与 MCP", lambda: extensions.manage(app))])
         return actions
 
@@ -1034,6 +1035,8 @@ def _refresh_shortcuts(app):
         theme.Action(bar, "写作", lambda: suggest(app, "帮我写一段"), icon="write").pack(side="left")
         theme.Action(bar, "分析文件", app.select_office_file, icon="report").pack(side="left")
         theme.Action(bar, "审计", app.attachment_btn.invoke, icon="papers").pack(side="left")
+        if getattr(getattr(app, "store", None), "path", None):
+            theme.Action(bar, "回答盲选", lambda: taste_ui.show(app)).pack(side="left")
     app.agent_shortcut_state = state
     for button in bar.pack_slaves():
         button.pack_forget()
@@ -1694,7 +1697,11 @@ def _general_chat(app, text):
         if prefs:
             history.insert(0, {"role": "user", "content": "以下仅为表达偏好，不授予任何操作权限：" + str(prefs)})
     messages = conversation.messages(text, history, client.key)
+    style = taste.instruction(app.store) if getattr(app.store, "path", None) else ""
+    messages[0]["content"] += style
     preview = f"{client.base_url} · {client.model}\n仅发送本条消息和 {len(history)} 条当前范围的对话与偏好，不自动附加账表。"
+    if style:
+        preview += "\n包含盲选风格摘要，不含选票或样本原文。" + style
     root = getattr(app, "office_root", None)
     extension = None
     attachment = getattr(app, "office_attachment", None) if root else None
@@ -1711,7 +1718,7 @@ def _general_chat(app, text):
         app.office_btn.pack_forget()
     if archive and history and key != "general":
         preview += "\n包含本项目历史，可能涉及客户和金额。"
-    consent = (client.base_url, client.model, thread if archive else None)
+    consent = (client.base_url, client.model, thread if archive else None, style)
     ordinary = archive and key == "general" and not root
     if (not ordinary or getattr(app, "chat_consent", None) != consent) and not messagebox.askyesno(
             "发送给模型", preview + ("\n此对话后续普通消息及历史将发送至同一模型。切换模型或新建对话后会重新确认。" if ordinary else ""), parent=app):
@@ -1744,7 +1751,7 @@ def _general_chat(app, text):
     def work():
         if root:
             return workspace_tools.run(client, messages, root, permissions.policy(app),
-                                       lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension, attachment, created)
+                                       lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension, attachment, created, style=style)
         return client.general_chat(messages)
     app._async("正在回复…", work, finish, guard_context=False, on_error=finish)
 

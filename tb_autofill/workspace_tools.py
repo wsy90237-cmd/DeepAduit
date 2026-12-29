@@ -90,7 +90,7 @@ def summarize(root, name, data, policy, question, cancelled):
     return result + "\n" + "\n".join(f"{k}　{v:,}" for k,v in sums.items()), output
 
 
-def run(client, messages, root, policy, confirm, cancelled, extension=None, attachment=None, created=None):
+def run(client, messages, root, policy, confirm, cancelled, extension=None, attachment=None, created=None, *, style=""):
     actions = dict(ACTIONS)
     question = messages[-1].get("content", "")
     aggregate = (attachment and attachment.suffix.lower() == ".xlsx" and
@@ -119,6 +119,7 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
                                "按原始单位转述金额，未标明币种的数字禁止添加元或货币符号。输出文件名必须来自用户原话。data 中 group 和 amount 用表头实际列名。")
     if attachment:
         messages[0]["content"] += f"已选单个文件，读取和汇总统一使用别名 input{attachment.suffix.lower()}。"
+    messages[0]["content"] += style
     outputs = []
     approved_data = False
     aggregated = False
