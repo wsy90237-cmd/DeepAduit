@@ -2561,7 +2561,64 @@ def _requested_period(text):
     return "opening" if "期初" in matches else "ending" if "期末" in matches else ""
 
 
-def _recent(app):
+def _resume_thread(app, db, thread):
+    if app.busy or app.agent_running or app.loaded_subject:
+        if app.busy or app.agent_running:
+            _append_message(app, "sys", "正在回复中，先停止或等这条结束再切换对话。")
+        return
+    workspace.navigate(app, "agent")
+    if app.agent_input.get("1.0", "end").strip() and not messagebox.askyesno(
+            "切换对话", "输入框里还有草稿，要放弃草稿并切换吗？", parent=app):
+        return
+    _clear(app)
+    app.memory_thread = thread
+    for question, reply in db.search("general", thread):
+        _append_message(app, "me", question)
+        _append_message(app, "agent", reply)
+    _recent(app)
+    app.agent_input.focus_set()
+
+
+def _pin_thread(app, db, thread, pinned):
+    db.pin("general", thread, pinned)
+    _recent(app)
+
+
+def _rename_thread(app, db, thread, current):
+    """重命名对话框：只改归档里的显示标题，不动原文、偏好与发送目的记录。"""
+    win = tk.Toplevel(app, bg=theme.PAPER)
+    win.title("重命名对话")
+    win.transient(app)
+    body = tk.Frame(win, bg=theme.PAPER)
+    body.pack(fill="both", expand=True, padx=18, pady=16)
+    tk.Label(body, text="对话标题（留空恢复自动标题）", bg=theme.PAPER, fg=theme.MUTED,
+             font=theme.font(10)).pack(anchor="w")
+    value = tk.StringVar(master=win, value=str(current)[:60])
+    entry = ttk.Entry(body, textvariable=value, font=theme.font(11))
+    entry.pack(fill="x", pady=(6, 12))
+    entry.focus_set()
+    entry.selection_range(0, "end")
+    row = tk.Frame(body, bg=theme.PAPER)
+    row.pack(fill="x")
+
+    def save(_event=None):
+        db.rename("general", thread, value.get())
+        win.destroy()
+        _recent(app)
+
+    def cancel(_event=None):
+        win.destroy()
+
+    ttk.Button(row, text="取消", style="Quiet.TButton", command=cancel).pack(side="right", padx=4)
+    ttk.Button(row, text="保存", style="Accent.TButton", command=save).pack(side="right")
+    win.bind("<Return>", save)
+    win.bind("<Escape>", cancel)
+    win.protocol("WM_DELETE_WINDOW", cancel)
+    theme.fit_window(win, 380, 170, fit_content=True)
+    return win
+
+
+def _recent(app, query=None):
     rail = getattr(app, "recent_chats", None)
     if rail is None or not getattr(getattr(app, "store", None), "path", None):
         return
@@ -2571,41 +2628,76 @@ def _recent(app):
     if app.loaded_subject:
         return
     db = memory_store.Archive(app.store.path.with_name("conversation.sqlite3"))
-    records = db.recent("general")
-    if not records:
+    if not hasattr(app, "recent_query_var"):
+        app.recent_query_var = tk.StringVar(master=app, value="")
+    if query is not None:
+        app.recent_query_var.set(query)
+    records = db.threads("general", app.recent_query_var.get())
+    if not records and not app.recent_query_var.get().strip():
         return
 
-    def resume(thread):
-        if app.busy or app.agent_running or app.loaded_subject:
-            return
-        workspace.navigate(app, "agent")
-        if app.agent_input.get("1.0", "end").strip() and not messagebox.askyesno(
-                "切换对话", "输入框里还有草稿，要放弃草稿并切换吗？", parent=app):
-            return
-        _clear(app)
-        app.memory_thread = thread
-        for question, reply in db.search("general", thread):
-            _append_message(app, "me", question)
-            _append_message(app, "agent", reply)
-        _recent(app)
-        app.agent_input.focus_set()
-
     tk.Label(rail, text="最近对话", bg=theme.RAIL, fg=theme.MUTED, font=theme.font(10)).pack(
-        anchor="w", padx=7, pady=(0, 9))
-    for thread, question in records:
-        title = " ".join(question.split())
-        if title in {"你好", "你好。", "嗨", "hi", "您好", "啊", "嗯", "哦", "在吗", "hello"}:
-            turns = db.search("general", thread)
-            if len(turns) > 1:
-                title = " ".join(turns[1][0].split())
-        if len(title) <= 1:
-            title = "新对话"
-        title = re.split("[。！？\\n]", title, maxsplit=1)[0] or title
+        anchor="w", padx=7, pady=(0, 6))
+    search = tk.Frame(rail, bg=theme.RAIL)
+    search.pack(fill="x", padx=4, pady=(0, 8))
+    entry = ttk.Entry(search, textvariable=app.recent_query_var, font=theme.font(10))
+    entry.pack(fill="x")
+    hint = tk.Label(entry, text="搜索对话", bg=theme.SURFACE_ALT, fg=theme.MUTED,
+                    font=theme.font(10), cursor="xterm", bd=0)
+    hint.bind("<Button-1>", lambda _event: entry.focus_set())
+
+    def sync_hint(*_args):
+        if app.recent_query_var.get():
+            hint.place_forget()
+        else:
+            hint.place(x=theme.px(app, 8), y=theme.px(app, 5))
+
+    listing = tk.Frame(rail, bg=theme.RAIL)
+    listing.pack(fill="both", expand=True)
+
+    def fill(_event=None):
+        for child in listing.winfo_children():
+            child.destroy()
+        word = app.recent_query_var.get()
+        rows = db.threads("general", word)
+        if not rows:
+            tk.Label(listing, text="没有匹配的对话" if word.strip() else "还没有对话",
+                     bg=theme.RAIL, fg=theme.MUTED, font=theme.font(10)).pack(anchor="w", padx=10, pady=6)
+            return
         font = tkfont.Font(root=app, font=theme.font(10))
-        while len(title) > 1 and font.measure(title) > theme.px(app, 150):
-            title = title[:-2] + "…"
-        active = thread == getattr(app, "memory_thread", None)
-        workspace.recent_item(rail, title, lambda value=thread: resume(value), active).pack(fill="x", pady=1)
+        for record in rows:
+            thread, title, pinned = record["thread"], record["title"], record["pinned"]
+            while len(title) > 1 and font.measure(title) > theme.px(app, 132 if pinned else 150):
+                title = title[:-2] + "…"
+            row = tk.Frame(listing, bg=theme.RAIL)
+            row.pack(fill="x", pady=1)
+            if pinned:
+                tk.Label(row, text="置顶", bg=theme.RAIL, fg=theme.MUTED,
+                         font=theme.font(8)).pack(side="right", padx=(0, 6))
+            item = workspace.recent_item(row, title, lambda value=thread: _resume_thread(app, db, value),
+                                         thread == getattr(app, "memory_thread", None))
+            item.pack(side="left", fill="x", expand=True)
+
+            def menu(event, value=thread, label=record["title"], flag=pinned):
+                popup = tk.Menu(app, tearoff=False, font=theme.font(10))
+                popup.add_command(label="取消置顶" if flag else "置顶",
+                                  command=lambda: _pin_thread(app, db, value, not flag))
+                popup.add_command(label="重命名…",
+                                  command=lambda: _rename_thread(app, db, value, label))
+                try:
+                    popup.tk_popup(event.x_root, event.y_root)
+                finally:
+                    popup.grab_release()
+
+            item.bind("<Button-3>", menu)
+
+    app.recent_search = entry
+    app.recent_fill = fill
+    entry.bind("<KeyRelease>", fill)
+    entry.bind("<Return>", fill)
+    app.recent_query_var.trace_add("write", lambda *_args: sync_hint())
+    sync_hint()
+    fill()
 
 
 def _clear(app):
