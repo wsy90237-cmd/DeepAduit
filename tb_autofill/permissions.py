@@ -2,6 +2,12 @@
 from dataclasses import dataclass
 
 MODES = ("只读", "标准", "高度自主")
+# 界面显示用的能力与范围说法；内部模式名保持不变，旧配置与测试仍按 MODES 判定。
+MODE_LABELS = {"只读": "只读", "标准": "按需批准", "高度自主": "完全访问"}
+
+
+def mode_label(mode):
+    return MODE_LABELS.get(mode, mode)
 
 
 @dataclass

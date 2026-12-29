@@ -37,6 +37,35 @@ def _label(parent, text, *, fg=SEC, size=9, weight="normal", bg=CARD, wrap=0, wi
                     width=width or 0)
 
 
+def _greeting(subject=None):
+    """按当下时间说一声好，避免首页永远是同一句模板问候。"""
+    hour = datetime.now().hour
+    if hour < 5:
+        lead = "夜深了"
+    elif hour < 11:
+        lead = "早上好"
+    elif hour < 13:
+        lead = "中午好"
+    elif hour < 18:
+        lead = "下午好"
+    else:
+        lead = "晚上好"
+    return f"{lead}，今天先核对什么？" if subject else f"{lead}，今天想聊点什么？"
+
+
+def _sync_send_state(app):
+    """输入框为空时发送按钮保持克制的禁用态；有内容才亮起。"""
+    button = getattr(app, "agent_start_btn", None)
+    field = getattr(app, "agent_input", None)
+    if button is None or field is None:
+        return
+    try:
+        ready = bool(field.get("1.0", "end-1c").strip())
+    except tk.TclError:
+        return
+    button.set_enabled(ready)
+
+
 def _card(parent, title):
     outer = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1, bd=0)
     outer.pack(fill="x", padx=30, pady=(14, 0))
@@ -49,8 +78,8 @@ def _card(parent, title):
 class _Choice(tk.Canvas):
     """Composer selector with a drawn chevron and a keyboard focus ring."""
 
-    def __init__(self, parent, label, command, *, shield=False):
-        self.command, self.shield = command, shield
+    def __init__(self, parent, label, command, *, shield=False, muted=False):
+        self.command, self.shield, self.muted = command, shield, muted
         super().__init__(parent, height=theme.px(parent, 32), bg=CARD, bd=0,
                          highlightthickness=0, cursor="hand2", takefocus=True)
         self.set_label(label)
@@ -77,7 +106,8 @@ class _Choice(tk.Canvas):
         if self.shield:
             self.create_line(*[p(i) for i in (18,9,24,11,24,16,22,20,18,23,14,20,12,16,12,11,18,9)],
                              fill=theme.INK_SOFT, width=1.5, joinstyle="round")
-        self.create_text(x, y, anchor="w", text=label, font=theme.font(10), fill=TX)
+        self.create_text(x, y, anchor="w", text=label, font=theme.font(10),
+                         fill=theme.MUTED if self.muted else TX)
         self.create_line(w-p(20), y-p(2), w-p(16), y+p(2), w-p(12), y-p(2),
                          fill=theme.INK_SOFT, width=1.5, capstyle="round", joinstyle="round")
 
@@ -367,6 +397,7 @@ def build(app):
             app.agent_input_hint.place_forget()
         else:
             app.agent_input_hint.place(in_=app.agent_input, x=8, y=theme.px(app, 4))
+        _sync_send_state(app)
         _refresh_send_preview(app, app.loaded_subject)
 
     app.agent_input.bind("<<Modified>>", sync_input, add="+")
@@ -380,9 +411,10 @@ def build(app):
 
     def draw_composer(_event=None):
         composer.delete("outline")
-        outline = "#D8D4CB" if composer.focus_get() is app.agent_input else BORDER
+        focused = composer.focus_get() is app.agent_input
+        outline = theme.ACCENT_QUIET if focused else BORDER
         theme.rounded_rect(composer, 1, 1, composer.winfo_width() - 1, composer.winfo_height() - 1,
-                           theme.px(app, 19), fill=CARD, outline=outline, tags="outline")
+                           theme.px(app, 22), fill=CARD, outline=outline, tags="outline")
 
     composer.bind("<Configure>", draw_composer, add="+")
     for surface in (composer, editor):
@@ -445,15 +477,17 @@ def build(app):
         if app.busy or app.agent_running or app.agent_prompt_active:
             return
         app.assistant_permissions.select(mode)
-        modes.set_label(mode)
+        modes.set_label(permissions.mode_label(mode))
 
     def mode_menu():
-        descriptions = {"只读": "查看资料，不改动文件", "标准": "可新建文件，重要操作先确认",
-                        "高度自主": "允许移动文件和操作桌面"}
-        _popover(modes, "操作权限", [(m, descriptions[m], m == app.assistant_permissions.mode,
+        descriptions = {"只读": "只能查看资料，不能改动文件",
+                        "标准": "新建可直接进行，改动或外发前先询问",
+                        "高度自主": "可移动文件和操作桌面，删除外发仍确认"}
+        _popover(modes, "能力与范围", [(permissions.mode_label(m), descriptions[m],
+                                      m == app.assistant_permissions.mode,
                                       lambda value=m: choose_mode(value)) for m in permissions.MODES])
 
-    modes = _Choice(buttons, "标准", mode_menu, shield=True)
+    modes = _Choice(buttons, permissions.mode_label("标准"), mode_menu, shield=True)
     modes.pack(side="left", padx=4)
     app.permission_picker = modes
 
@@ -482,7 +516,7 @@ def build(app):
             options = [(model_label(m), "", m == current_model(),
                         lambda value=m: choose_model(value)) for m in models]
             _popover(picker, "模型  ·  " + host[:26], options, right=True)
-        picker = app.model_picker = _Choice(buttons, model_label(current_model()), model_menu)
+        picker = app.model_picker = _Choice(buttons, model_label(current_model()), model_menu, muted=True)
         app.sync_model_label = lambda: picker.set_label(model_label(current_model()))
 
     def toggle_preview():
@@ -500,6 +534,7 @@ def build(app):
         picker.pack(side="right", padx=4)
     app.agent_stop_btn = ttk.Button(buttons, text="停止", style="CardQuiet.TButton", command=lambda: stop(app), state="disabled")
     _refresh_send_preview(app, app.loaded_subject)
+    _sync_send_state(app)
 
     # ---- 右侧：本次运行 ----
     side_area = layout.scroll_host(main, bg=BG)
@@ -542,8 +577,8 @@ def build(app):
     app.agent_arrange = arrange
 
     def panel(row, title):
-        card = tk.Frame(side, bg=CARD, highlightbackground=BORDER, highlightthickness=1 if row == 0 else 0, bd=0)
-        card.grid(row=row, column=0, sticky="nsew", pady=(0, 8))
+        card = tk.Frame(side, bg=CARD, highlightbackground=BORDER, highlightthickness=1, bd=0)
+        card.grid(row=row, column=0, sticky="nsew", pady=(0, 10))
         _label(card, title, fg=TX, size=11, weight="bold").pack(anchor="w", padx=14, pady=(12, 6))
         body = tk.Frame(card, bg=CARD)
         body.pack(fill="both", expand=True, padx=14, pady=(0, 12))
@@ -563,7 +598,7 @@ def build(app):
                                       command=app._open_tb_review, state="disabled")
     app.agent_review_btn.pack(anchor="w", pady=(4, 0))
 
-    budget = panel(3, "运行用量")
+    budget = panel(3, "本次用量")
     app.agent_meters = {}
     for key, title in (("model", "模型请求"), ("tool", "工具调用"), ("time", "用时")):
         meter = theme.Meter(budget, title)
@@ -1158,9 +1193,7 @@ def _refresh_shortcuts(app):
     else:
         theme.Action(bar, "写作", lambda: suggest(app, "帮我写一段"), icon="write").pack(side="left")
         theme.Action(bar, "分析文件", app.select_office_file, icon="report").pack(side="left")
-        theme.Action(bar, "审计", app.attachment_btn.invoke, icon="papers").pack(side="left")
-        if getattr(getattr(app, "store", None), "path", None):
-            theme.Action(bar, "回答盲选", lambda: taste_ui.show(app)).pack(side="left")
+        theme.Action(bar, "添加资料", app.attachment_btn.invoke, icon="papers").pack(side="left")
     app.agent_shortcut_state = state
     for button in bar.pack_slaves():
         button.pack_forget()
@@ -1220,6 +1253,7 @@ def suggest(app, text):
         return
     app.agent_input.delete("1.0", "end")
     app.agent_input.insert("1.0", text)
+    _sync_send_state(app)
     app.agent_input.focus_set()
 
 
@@ -1326,7 +1360,8 @@ def _show_welcome(app):
     welcome = getattr(app, "agent_welcome", None)
     if welcome is not None:
         welcome.place(relx=0.5, rely=1, y=-10, anchor="s")
-        app.agent_shortcuts.grid(row=4, column=0, columnspan=2, sticky="n", pady=(18, 0))
+        app.agent_shortcuts.grid(row=4, column=0, columnspan=2, sticky="nw",
+                                 padx=theme.px(app, 14), pady=(14, 0))
         app.agent_shortcuts.master.rowconfigure(4, weight=1)
 
 
@@ -1895,6 +1930,7 @@ def _send(app):
     summary = _social_reply(app, text)
     if summary:
         app.agent_input.delete("1.0", "end")
+        _sync_send_state(app)
         _append_message(app, "me", text)
         _append_message(app, "agent", summary)
         if (_REVIEW_QUERY.fullmatch(text) or _DETAIL_QUERY.fullmatch(text)) and (review := _current_review(app)):
@@ -1910,12 +1946,14 @@ def _send(app):
         return
     if respond is not None:
         app.agent_input.delete("1.0", "end")
+        _sync_send_state(app)
         respond(text)
         return
     if getattr(app, "agent_prompt_active", None) is not None:
         return
     _append_message(app, "me", text)
     app.agent_input.delete("1.0", "end")
+    _sync_send_state(app)
     from . import ledger_chat
     if getattr(app, "ledger_pending", None) and text in {"继续", "继续匹配", "接着来"}:
         return ledger_chat.resume(app)
@@ -2351,10 +2389,12 @@ def _recent(app):
         anchor="w", padx=7, pady=(0, 9))
     for thread, question in records:
         title = " ".join(question.split())
-        if title in {"你好", "你好。", "嗨", "hi", "您好"}:
+        if title in {"你好", "你好。", "嗨", "hi", "您好", "啊", "嗯", "哦", "在吗", "hello"}:
             turns = db.search("general", thread)
             if len(turns) > 1:
                 title = " ".join(turns[1][0].split())
+        if len(title) <= 1:
+            title = "新对话"
         title = re.split("[。！？\\n]", title, maxsplit=1)[0] or title
         font = tkfont.Font(root=app, font=theme.font(10))
         while len(title) > 1 and font.measure(title) > theme.px(app, 150):
@@ -2384,7 +2424,7 @@ def _clear(app):
         app.office_root = app.office_attachment = None
         app.office_btn.configure(text="办公")
     if getattr(app, "permission_picker", None):
-        app.permission_picker.set_label("标准")
+        app.permission_picker.set_label(permissions.mode_label("标准"))
         app.assistant_permissions.select("标准")
     app.general_history = []
     _recent(app)
@@ -2399,6 +2439,7 @@ def _clear(app):
     app.agent_avatar_canvas = None
     app.agent_chat.configure(state="disabled")
     app.agent_input.delete("1.0", "end")
+    _sync_send_state(app)
     _show_welcome(app)
     _set_gaps(app, [])
     _reset_meters(app)
@@ -2505,7 +2546,7 @@ def refresh(app):
         _refresh_shortcuts(app)
         app.chat_title.configure(text=f"{subject.name[:20]}  ·  {subject.year}.{subject.month:02d}"
                                  if subject else "")
-        app.agent_greeting.configure(text="今天先核对什么？" if subject else "今天想聊点什么？")
+        app.agent_greeting.configure(text=_greeting(subject))
         intro = (f"{subject.name} · {subject.year}-{subject.month:02d} · 余额表 {len(app.rows):,} 行"
                  if subject else "直接聊聊，选择办公目录，或者拖入科目余额表开始核对。")
         app.agent_intro.configure(text=intro, wraplength=theme.px(app, 430))
@@ -2532,7 +2573,7 @@ def refresh(app):
     app.agent_review_btn.configure(state="normal" if app.scan is not None and not app.busy else "disabled")
     if subject is None:
         _refresh_pending(app)
-        app.agent_context_var.set("可添加科目余额表、鼎信诺项目文件夹或直接发送账套名称。")
+        app.agent_context_var.set("")
         return
     template = Path(app.template_var.get().strip()).name if app.template_var.get().strip() else "未选模板"
     state = "已配置" if getattr(app, "store", None) and app.store.has_key and app.store.data.get("ai_enabled") else "未启用模型"

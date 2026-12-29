@@ -28,10 +28,11 @@ HAIRLINE_STRONG = "#C8C6BE"
 ACCENT = "#A94D34"
 ACCENT_DARK = "#943F29"
 ACCENT_SOFT = "#F4E7DF"
+ACCENT_QUIET = "#C08D77"
 
 RAIL = "#F3F2ED"
-RAIL_HOVER = "#EAE7DF"
-RAIL_ACTIVE = "#E5E4DD"
+RAIL_HOVER = "#EEEBE4"
+RAIL_ACTIVE = "#EAE4DA"
 
 OK, WARN, BAD, INFO = "#2F7552", "#8D6414", "#A33A2F", "#3E5F7A"
 OK_SOFT, WARN_SOFT, BAD_SOFT, INFO_SOFT = "#EAF4EE", "#FBF1DD", "#FAE9E5", "#EBF1F7"
@@ -654,18 +655,36 @@ class Action(tk.Canvas):
         base = PRIMARY if primary else parent.cget("bg") if quiet else SURFACE_ALT
         edge = "" if primary or quiet else HAIRLINE
         ink = SURFACE if primary else INK_SOFT
-        shape = rounded_rect(self, 1, 1, width - 1, height - 1, px(self, 10) if primary else height / 2,
-                             fill=base, outline=edge)
+        self._base, self._edge, self._ink = base, edge, ink
+        self._enabled = True
+        shape = self._shape = rounded_rect(self, 1, 1, width - 1, height - 1,
+                                           px(self, 10) if primary else height / 2,
+                                           fill=base, outline=edge)
         if icon:
             draw_icon(self, icon, left, (height - size) / 2, size, ink)
         if text:
-            self.create_text(offset, height / 2, text=text, anchor="w", font=label_font, fill=ink)
-        self.bind("<Enter>", lambda e: self.itemconfigure(shape, fill=PRIMARY_HOVER if primary else PAPER_DEEP))
-        self.bind("<Leave>", lambda e: self.itemconfigure(shape, fill=base))
+            self.create_text(offset, height / 2, text=text, anchor="w", font=label_font, fill=ink,
+                             tags=("label",))
+        self.bind("<Enter>", lambda e: self._enabled and self.itemconfigure(
+            shape, fill=PRIMARY_HOVER if primary else PAPER_DEEP))
+        self.bind("<Leave>", lambda e: self._enabled and self.itemconfigure(shape, fill=base))
         self.bind("<FocusIn>", lambda e: self.itemconfigure(shape, outline=ACCENT if primary else INK))
         self.bind("<FocusOut>", lambda e: self.itemconfigure(shape, outline=edge))
         for event in ("<ButtonRelease-1>", "<Return>", "<space>"):
             self.bind(event, lambda e: self.invoke())
+
+    def set_enabled(self, enabled):
+        """切换可用态：不可用时降为暖灰底与灰字，不响应悬停。点击仍由命令自身校验。"""
+        enabled = bool(enabled)
+        if enabled == self._enabled:
+            return
+        self._enabled = enabled
+        self.configure(cursor="hand2" if enabled else "arrow")
+        fill = self._base if enabled else PAPER_DEEP
+        ink = self._ink if enabled else MUTED
+        self.itemconfigure(self._shape, fill=fill, outline=self._edge if enabled else "")
+        self.itemconfigure("icon", fill=ink)
+        self.itemconfigure("label", fill=ink)
 
     def invoke(self):
         if self.cget("state") != "disabled":
