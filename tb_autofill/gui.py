@@ -1163,7 +1163,8 @@ class App(tk.Tk):
         self.page_header = bar
         bar.grid(row=0, column=0, sticky="ew")
         inner = tk.Frame(bar, bg=BG)
-        inner.pack(fill="x", padx=32, pady=(20, 12))
+        self.header_inner = inner
+        inner.pack(fill="x", padx=32, pady=(26, 14))
         inner.columnconfigure(0, weight=1)
         tk.Label(inner, textvariable=self.page_title, bg=BG, fg=TX,
                  font=theme.font(23, family="display"), anchor="w").grid(

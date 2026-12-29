@@ -5,6 +5,7 @@ No slogans, no duplicated headings, no explanatory paragraphs; amounts stay loca
 """
 
 import threading
+import weakref
 import tkinter as tk
 from decimal import Decimal
 from pathlib import Path
@@ -35,7 +36,7 @@ class ScrollArea(tk.Frame):
         self._window = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
         self.body.bind("<Configure>", self._on_body)
         self.canvas.bind("<Configure>", self._on_canvas)
-        self._wheel_bound = set()
+        self._wheel_bound = weakref.WeakSet()
 
     def set_height(self, height):
         self.canvas.configure(height=max(80, int(height)))
@@ -120,18 +121,21 @@ class NavItem(tk.Canvas):
     """导航项：线性图标 + 文字；选中与悬停用圆角浅底，不用侧边竖线。"""
 
     def __init__(self, parent, key, title, command):
-        super().__init__(parent, bg=theme.RAIL, height=theme.px(parent, 40), bd=0,
+        super().__init__(parent, bg=theme.RAIL, width=1, height=theme.px(parent, 34 if key == "recent" else 37), bd=0,
                          highlightthickness=0, cursor="hand2", takefocus=1)
         self.key, self._title, self._command = key, title, command
         self._active, self._hover, self._badge = False, False, ""
         self.bind("<Configure>", lambda _event: self._paint())
-        self.bind("<Button-1>", lambda _event: self._command())
+        self.bind("<Button-1>", lambda _event: self.invoke())
         self.bind("<Return>", lambda _event: self._command())
         self.bind("<space>", lambda _event: self._command())
         self.bind("<FocusIn>", lambda _event: self._paint())
         self.bind("<FocusOut>", lambda _event: self._paint())
         self.bind("<Enter>", self._enter, add="+")
         self.bind("<Leave>", self._leave, add="+")
+
+    def invoke(self):
+        return self._command()
 
     def _enter(self, _event=None):
         self._hover = True
@@ -152,19 +156,33 @@ class NavItem(tk.Canvas):
     def _paint(self):
         self.delete("all")
         width, height = max(1, self.winfo_width()), max(1, self.winfo_height())
-        if self._active or self._hover:
-            theme.rounded_rect(self, 0, 1, width, height - 1, theme.px(self, 8),
-                               fill=theme.RAIL_ACTIVE if self._active else theme.RAIL_HOVER, outline="")
+        focus = self.focus_get() is self
+        if self._active or self._hover or focus:
+            theme.rounded_rect(self, 1, 1, width - 1, height - 1, theme.px(self, 16),
+                               fill=theme.RAIL_ACTIVE if self._active else theme.RAIL_HOVER,
+                               outline=theme.MUTED if focus else "")
         ink = theme.INK if self._active else theme.INK_SOFT
-        size = theme.px(self, 18)
-        theme.draw_icon(self, self.key, theme.px(self, 12), (height - size) / 2, size, ink)
-        self.create_text(theme.px(self, 40), height / 2, text=self._title, anchor="w", fill=ink,
-                         font=theme.font(11, weight="bold" if self._active else "normal"))
-        if self.focus_get() is self:
-            self.create_rectangle(2, 3, width - 3, height - 4, outline=theme.ACCENT_DARK, dash=(2, 2))
+        recent = self.key == "recent"
+        if not recent:
+            size = theme.px(self, 17)
+            if self.key == "plus":
+                x, r = theme.px(self, 20), theme.px(self, 9)
+                self.create_oval(x-r, height/2-r, x+r, height/2+r, fill=theme.INK, outline="")
+                size = theme.px(self, 14)
+                theme.draw_icon(self, self.key, x-size/2, (height-size)/2, size, theme.SURFACE)
+            else:
+                theme.draw_icon(self, self.key, theme.px(self, 12), (height-size)/2, size, ink)
+        self.create_text(theme.px(self, 12 if recent else 39), height / 2, text=self._title,
+                         anchor="w", fill=ink, font=theme.font(10, weight="bold" if self.key == "plus" else "normal"))
         if self._badge:
             self.create_text(width - theme.px(self, 12), height / 2, text=self._badge, anchor="e",
                              fill=theme.WARN, font=(theme.FAMILY["mono"], 8))
+
+
+def recent_item(rail, title, command, active):
+    item = NavItem(rail, "recent", title, command)
+    item.set_active(active)
+    return item
 
 
 def build_shell(app):
@@ -193,7 +211,7 @@ def build_shell(app):
     app.toggle_sidebar = toggle_sidebar
 
     brand_row = tk.Frame(sidebar, bg=NAV)
-    brand_row.pack(fill="x", padx=theme.px(app, 16), pady=(18, 20))
+    brand_row.pack(fill="x", padx=theme.px(app, 16), pady=(22, 24))
     tk.Label(brand_row, image=app.brand_small, bg=NAV, bd=0).pack(side="left")
     tk.Label(brand_row, text=APP_NAME, bg=NAV, fg=theme.INK,
              font=(theme.FAMILY["latin"], 16, "bold")).pack(side="left", padx=(9, 0))
@@ -204,7 +222,7 @@ def build_shell(app):
         agent_ui._clear(app)
         app.agent_input.focus_set()
 
-    NavItem(sidebar, "plus", "新对话", new_dialog).pack(fill="x", padx=12, pady=1)
+    NavItem(sidebar, "plus", "新对话", new_dialog).pack(fill="x", padx=theme.px(app, 10), pady=1)
     app.nav_buttons = {}
     app.nav_rows = {}
     app.active_page = "agent"
@@ -212,19 +230,20 @@ def build_shell(app):
         if key == "security":
             continue
         item = NavItem(sidebar, key, title, lambda key=key: navigate(app, key))
-        item.pack(fill="x", padx=12, pady=1)
+        item.pack(fill="x", padx=theme.px(app, 10), pady=1)
         app.nav_buttons[key] = item
         app.nav_rows[key] = item
 
     footer = tk.Frame(sidebar, bg=NAV)
-    footer.pack(side="bottom", fill="x", padx=12, pady=(0, 16))
+    footer.pack(side="bottom", fill="x", padx=theme.px(app, 10), pady=(0, 12))
     settings_item = NavItem(footer, "security", PAGES["security"], lambda: navigate(app, "security"))
     settings_item.pack(fill="x", pady=(0, 6))
     app.nav_buttons["security"] = settings_item
     app.nav_rows["security"] = settings_item
 
-    app.recent_chats = tk.Frame(sidebar, bg=NAV)
-    app.recent_chats.pack(fill="both", expand=True, padx=theme.px(app, 14), pady=(26, 8))
+    recent = ScrollArea(sidebar, bg=NAV, height=1)
+    recent.pack(fill="both", expand=True, padx=theme.px(app, 10), pady=(26, 8))
+    app.recent_chats = recent.body
     app.content = tk.Frame(app, bg=BG)
     app.content.grid(row=0, column=1, sticky="nsew")
     app.content.columnconfigure(0, weight=1)
@@ -261,12 +280,14 @@ def _build_papers(app):
     actions = tk.Frame(page, bg=BG)
     actions.grid(row=0, column=0, sticky="ew", padx=32, pady=(8, 0))
     from . import agent_ui, evidence_ui, ledger_chat
-    theme.Action(actions, "添加文件", lambda: ledger_chat.browse(app), icon="plus").pack(side="left")
+    theme.Action(actions, "添加文件", lambda: ledger_chat.browse(app), icon="plus", primary=True).pack(side="left")
     theme.Action(actions, "查找鼎信诺", lambda: ledger_chat.discover(app),
                  icon="folder").pack(side="left", padx=(8, 0))
     app.home_import_review = ttk.Button(actions, text="复核导入", style="Quiet.TButton",
                                         command=lambda: excel_ui.reopen(app))
-    more = ttk.Menubutton(actions, text="更多", width=5)
+    more = ttk.Menubutton(actions, text="更多", width=5, style="Ledger.TMenubutton")
+    ttk.Style(app).configure("Ledger.TMenubutton", background=BG, foreground=INK, borderwidth=0,
+                              relief="flat", padding=(10, 6), font=theme.font(10))
     menu = tk.Menu(more, tearoff=False, font=theme.font(11))
     menu.add_command(label="本地核对 TB", command=lambda: agent_ui._open_tb_template(app, local_review=True))
     menu.add_command(label="在对话中制作底稿", command=lambda: _start_paper_chat(app))
@@ -304,7 +325,7 @@ def _build_account_tables(app):
     head = tk.Frame(accounts.body, bg=theme.SURFACE)
     head.pack(fill="x", padx=16, pady=(12, 8))
     tk.Label(head, text="科目余额表", bg=theme.SURFACE, fg=INK,
-             font=theme.font(12, weight="bold", family="display")).pack(side="left")
+             font=theme.font(12, weight="bold")).pack(side="left")
     app.accounts_summary = tk.StringVar(value="尚未读取账套")
     tk.Label(head, textvariable=app.accounts_summary, bg=theme.SURFACE, fg=MUTED,
              font=theme.font(10)).pack(side="left", padx=12)
@@ -336,6 +357,12 @@ def _build_account_tables(app):
     app.accounts_tree.tag_configure("odd", background=theme.SURFACE_ALT)
     theme.grid_tree(app.accounts_tree, holder, horizontal=True)
     app.accounts_tree.bind("<<TreeviewSelect>>", lambda _event: _on_account_select(app))
+    empty = app.accounts_empty = tk.Frame(holder, bg=theme.SURFACE)
+    mark = tk.Canvas(empty, width=42, height=42, highlightthickness=0, bg=theme.SURFACE)
+    theme.draw_icon(mark, "papers", 4, 4, 34, theme.MUTED)
+    mark.pack()
+    app.accounts_empty_note = tk.Label(empty, bg=theme.SURFACE, fg=MUTED, font=theme.font(11))
+    app.accounts_empty_note.pack(pady=(8, 0))
 
     journal = app.journal_card = theme.RoundCard(page, pad=0)
     journal.grid(row=3, column=0, sticky="nsew", padx=32, pady=(10, 12))
@@ -343,7 +370,7 @@ def _build_account_tables(app):
     head.pack(fill="x", padx=16, pady=(12, 2))
     app.journal_title = tk.StringVar(value="序时账")
     tk.Label(head, textvariable=app.journal_title, bg=theme.SURFACE, fg=INK,
-             font=theme.font(11, weight="bold", family="display")).pack(side="left")
+             font=theme.font(11, weight="bold")).pack(side="left")
     app.journal_summary = tk.StringVar(value="")
     tk.Label(head, textvariable=app.journal_summary, bg=theme.SURFACE, fg=MUTED,
              font=theme.font(11)).pack(side="right")
@@ -433,7 +460,17 @@ def _fill_accounts(app):
     app._account_by_iid = {}
     rows = list(getattr(app, "_account_rows", ()) or ())
     reports = getattr(app, "account_reports", {})
+    def show_empty(message=""):
+        if hasattr(app, "accounts_empty"):
+            if message:
+                app.accounts_empty_note.configure(text=message)
+                app.accounts_empty.place(relx=.5, rely=.56, anchor="center")
+            else:
+                app.accounts_empty.place_forget()
+
+    show_empty()
     if not rows:
+        show_empty("导入余额表后，可在这里浏览各级科目。" if not getattr(app, "loaded_subject", None) else "当前账套没有可显示的科目。")
         app.accounts_summary.set("尚未读取账套" if getattr(app, "loaded_subject", None) is None
                                  else "未读到科目")
         return
@@ -443,6 +480,8 @@ def _fill_accounts(app):
                    if query in row.code.casefold() or query in row.name.casefold()
                    or query in str(getattr(row, "path", "") or "").casefold()
                    or query in reports.get(row.code, "").casefold()]
+        if not matches:
+            show_empty("没有匹配的科目，按 Esc 清除搜索。")
         for index, row in enumerate(matches):
             iid = f"match-{index}"
             tree.insert("", "end", iid=iid, text=row.code, values=_account_values(row, reports),
@@ -676,7 +715,16 @@ def _build_report(app):
 
 
 def _build_settings(app):
-    page = scroll_page(app, "security")
+    body = scroll_page(app, "security")
+    page = tk.Frame(body, bg=BG)
+    page.grid(row=0, column=0, sticky="ew")
+
+    def align(event):
+        margin = max(0, (event.width - theme.px(app, 800)) // 2)
+        page.grid_configure(padx=margin)
+        if app.active_page == "security":
+            app.header_inner.pack_configure(padx=margin + 32)
+    body.bind("<Configure>", align, add="+")
     page.columnconfigure(0, weight=1)
     box = theme.RoundCard(page, pad=0)
     box.grid(row=0, column=0, sticky="ew", padx=32, pady=(8, 0))
@@ -702,7 +750,11 @@ def _build_settings(app):
 
     model = setting("对话模型", app.ai_state)
     theme.Action(model, "模型设置", app._open_ai_settings).pack(side="right")
-    buttons = setting("账套来源", "自动查找不到文件时，可在这里指定。")
+    from . import taste_ui, memory_store
+    preferences = setting("对话偏好", "通过盲选调整表达风格，或管理本机记忆。")
+    theme.Action(preferences, "回答盲选", lambda: taste_ui.show(app)).pack(side="left", padx=(0, 8))
+    theme.Action(preferences, "记忆与原文", lambda: memory_store.manage(app)).pack(side="left")
+    buttons = setting("账套来源", "连接鼎信诺，或从 Excel 导入余额表。")
     logs = setting("操作记录", "查看运行过程与校验结果。")
     theme.Action(logs, "校验日志", app._verify_audit).pack(side="left", padx=8)
     theme.Action(logs, "运行日志", app._open_log).pack(side="left")
@@ -721,6 +773,7 @@ def _build_settings(app):
 
     def show_source():
         app.home_source.grid()
+        app.after_idle(lambda: app.page_scrolls["security"].canvas.yview_moveto(1))
         app.install_entry.focus_set()
 
     app.show_source = show_source
@@ -778,6 +831,8 @@ def navigate(app, key):
         app.page_header.grid_remove()
     else:
         app.page_header.grid()
+        margin = max(0, (app.page_scrolls[key].body.winfo_width() - theme.px(app, 800)) // 2) if key == "security" else 0
+        app.header_inner.pack_configure(padx=margin + 32)
         if key == "security":
             app.page_subtitle.grid_remove()
             app.page_stats.grid_remove()

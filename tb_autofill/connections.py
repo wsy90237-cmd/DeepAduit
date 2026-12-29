@@ -41,8 +41,8 @@ class ModelDialog(tk.Toplevel):
         head = tk.Frame(self, bg=BG)
         head.pack(fill="x", padx=24, pady=(20, 12))
         tk.Label(head, text="模型服务", bg=BG, fg=FG,
-                 font=(theme.FAMILY["display"], 18, "bold")).pack(anchor="w")
-        tk.Label(head, text="DeepSeek 或兼容接口", bg=BG,
+                 font=theme.font(18, family="display")).pack(anchor="w")
+        tk.Label(head, text="连接 DeepSeek 或兼容服务", bg=BG,
                  fg=theme.MUTED, font=(theme.FAMILY["body"], 9)).pack(anchor="w", pady=(4, 0))
 
         # 底部操作栏先占位（pack 顺序决定分配顺序）：滚动区再高也挤不掉它。
@@ -59,7 +59,7 @@ class ModelDialog(tk.Toplevel):
         self.endpoint = tk.StringVar(value=store.data.get("base_url", settings.DEFAULT_BASE_URL))
         self.model = tk.StringVar(value=store.data.get("model", settings.MODELS[0]))
         self.state = tk.StringVar(
-            value="已保存 Key；留空则沿用原 Key 重新连接。" if store.has_key else "尚未配置。")
+            value="已保存密钥。留空可使用现有密钥重新连接。" if store.has_key else "尚未配置。")
 
         tk.Label(body, text="API Key", bg=BG, fg=FG, font=FONT).grid(
             row=0, column=0, sticky="w", padx=(0, COLUMN_GAP))
@@ -68,7 +68,7 @@ class ModelDialog(tk.Toplevel):
         self.connect_button = ttk.Button(body, text="连接并保存", style="Accent.TButton",
                                          command=self._connect)
         self.connect_button.grid(row=0, column=2, padx=(LABEL_GAP, 0))
-        tk.Label(body, text="Key 仅保存在本机。", bg=BG, fg=theme.MUTED,
+        tk.Label(body, text="密钥仅保存在本机。", bg=BG, fg=theme.MUTED,
                  font=(theme.FAMILY["body"], 8)).grid(row=1, column=1, columnspan=2,
                                                       sticky="w", pady=(6, 0))
 
@@ -93,7 +93,7 @@ class ModelDialog(tk.Toplevel):
         ttk.Button(self.advanced, text="刷新模型列表",
                    command=lambda: self._connect(refresh_only=True)).grid(
             row=1, column=2, padx=(LABEL_GAP, 0), pady=(LABEL_GAP, 0))
-        note = ttk.Label(self.advanced, text="兼容接口需支持 /models 与 JSON Chat Completions；"
+        note = ttk.Label(self.advanced, text="兼容接口需支持 /models 与 JSON Chat Completions。"
                                              "换地址必须重新输入对应 Key。", justify="left")
         note.grid(row=2, column=0, columnspan=3, sticky="w", pady=(LABEL_GAP, 0))
         theme.wrap_to_parent(note, padding=LABEL_GAP * 2)

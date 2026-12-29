@@ -114,42 +114,99 @@ def current(app):
 
 def manage(app):
     import tkinter as tk
-    from tkinter import ttk, simpledialog
+    from tkinter import ttk
+    from . import theme, dialogs
     db, key, thread = current(app)
-    win = tk.Toplevel(app)
-    win.title("记忆与原文 · 当前范围")
-    box = tk.Listbox(win, width=64, height=6)
-    box.pack(fill="x")
+    win = tk.Toplevel(app, bg=theme.PAPER)
+    win.title("记忆与原文")
+    win.transient(app)
+    theme.fit_window(win, 710, 610, min_width=550, min_height=490)
+    win.bind("<Escape>", lambda _: win.destroy())
+    frame = tk.Frame(win, bg=theme.PAPER)
+    frame.pack(fill="both", expand=True, padx=theme.px(win, 24), pady=theme.px(win, 18))
+    header = tk.Frame(frame, bg=theme.PAPER)
+    header.pack(fill="x")
+    tk.Label(header, text="回复偏好", font=theme.font(16, family="display"),
+             bg=theme.PAPER, fg=theme.INK).pack(side="left")
+    scope_label = "当前项目" if key != "general" else "通用对话"
+    tk.Label(header, text=scope_label, font=theme.font(10),
+             bg=theme.PAPER, fg=theme.MUTED).pack(side="right")
+    tk.Label(frame, text="只记录表达习惯。请勿填写凭据或客户数据。", font=theme.font(10),
+             bg=theme.PAPER, fg=theme.MUTED).pack(anchor="w", pady=(4, 10))
+    card = theme.RoundCard(frame, pad=theme.px(win, 12))
+    card.pack(fill="x")
+    listing = tk.Frame(card.body, bg=theme.SURFACE)
+    listing.pack(fill="x")
+    box = tk.Listbox(listing, height=4, font=theme.font(11), activestyle="none",
+                     bg=theme.SURFACE, fg=theme.INK, bd=0, highlightthickness=0,
+                     selectbackground=theme.PAPER_DEEP, selectforeground=theme.INK, exportselection=False)
+    theme.grid_tree(box, listing, horizontal=True)
+    bar = tk.Frame(card.body, bg=theme.SURFACE)
+    bar.pack(fill="x", pady=(8, 0))
+    entry = ttk.Entry(bar, font=theme.font(10))
+    entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
     items = []
 
     def refresh():
         items[:] = db.preferences(key)
         box.delete(0, "end")
+        entry.delete(0, "end")
         for _, value in items:
             box.insert("end", value)
+        box.configure(height=min(4, max(1, len(items))))
+        if not items:
+            box.insert("end", "还没有偏好，可以在下方添加。")
+            box.itemconfigure(0, fg=theme.MUTED)
+
+    def select(_):
+        if items and box.curselection():
+            entry.delete(0, "end")
+            entry.insert(0, items[box.curselection()[0]][1])
 
     def change(action):
         selected = box.curselection()
-        if action and not selected:
+        if action and not (selected and items):
+            return dialogs.showinfo("请选择偏好", "请先选择要修改或删除的偏好。", parent=win)
+        item = items[selected[0]][0] if action else None
+        value = entry.get().strip()
+        if action == 2:
+            if not dialogs.askyesno("删除偏好", items[selected[0]][1], parent=win):
+                return
+            value = ""
+        elif not clean_chat_text(value).strip():
+            entry.focus_set()
             return
-        item, old = items[selected[0]] if action else (None, "")
-        value = "" if action == 2 else simpledialog.askstring("回复偏好", "仅记录表达习惯，不要填写凭据或客户数据。",
-                                                           initialvalue=old, parent=win)
-        if value is not None:
-            db.preference(key, value, item)
-            refresh()
+        db.preference(key, value, item)
+        refresh()
+
+    box.bind("<<ListboxSelect>>", select)
+    for i, title in enumerate(("添加", "修改", "删除")):
+        theme.Action(bar, title, lambda n=i: change(n), quiet=i == 2, primary=i == 0).pack(side="left", padx=2)
     refresh()
-    bar = ttk.Frame(win)
-    bar.pack(fill="x")
-    for i,label in enumerate(("添加偏好", "修改", "删除")):
-        ttk.Button(bar, text=label, command=lambda n=i: change(n)).pack(side="left")
-    word = ttk.Entry(win)
-    word.pack(fill="x")
-    output = tk.Text(win, width=64, height=15, wrap="char")
-    def find():
+
+    search = tk.Frame(frame, bg=theme.PAPER)
+    search.pack(fill="x", pady=(18, 10))
+    tk.Label(search, text="对话原文", font=theme.font(14, family="display"),
+             bg=theme.PAPER, fg=theme.INK).pack(side="left")
+    archive = theme.RoundCard(frame, pad=theme.px(win, 12))
+    archive.pack(fill="both", expand=True)
+    output = tk.Text(archive.body, width=1, height=1, wrap="char", font=theme.font(11), spacing2=3,
+                     bg=theme.SURFACE, fg=theme.INK, bd=0, highlightthickness=0)
+    output.tag_configure("speaker", foreground=theme.MUTED, font=theme.font(10), spacing3=5)
+    theme.grid_tree(output, archive.body)
+
+    def find(_=None):
+        output.configure(state="normal")
         output.delete("1.0", "end")
-        for q,a in db.search(key, thread, word.get()):
-            output.insert("end", f"我　{q}\n助手　{a}\n\n")
-    ttk.Button(win, text="检索当前对话原文", command=find).pack()
-    output.pack(fill="both", expand=True)
+        matches = db.search(key, thread, word.get())
+        if not matches:
+            output.insert("end", "没有匹配的内容" if word.get() else "当前对话暂无记录", "speaker")
+        for q, a in matches:
+            output.insert("end", "你\n", "speaker", q+"\n\n", (), "助手\n", "speaker", a+"\n\n", ())
+        output.configure(state="disabled")
+
+    theme.Action(search, "搜索", find).pack(side="right")
+    word = ttk.Entry(search, font=theme.font(10))
+    word.pack(side="right", padx=(6, 8))
+    word.bind("<Return>", find)
     find()

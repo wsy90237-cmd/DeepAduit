@@ -1,10 +1,4 @@
-"""主题化消息框：替代原生 `tkinter.messagebox`。
-
-原生消息框是系统灰底、System 字体、系统图标，跟暖白纸面完全脱节。这里用同一套
-令牌重画：PAPER 画布、SURFACE 卡片、1px 发丝边框、衬线标题，主操作橙色置右；
-`Esc` 取消、`Enter` 确认。函数签名与返回值跟 `messagebox` 保持一致，调用点
-只需把导入换成 `from . import dialogs as messagebox`。
-"""
+"""与 tkinter.messagebox 兼容的主题化消息框，保留焦点与模态语义。"""
 
 from __future__ import annotations
 
@@ -15,6 +9,7 @@ from . import layout, theme
 
 # 待按类型的着色徽记：不用 emoji，全部用 Canvas 画。
 _TONES = {
+    "ask": (theme.INK_SOFT, theme.PAPER_DEEP),
     "info": (theme.INFO, theme.INFO_SOFT),
     "ok": (theme.OK, theme.OK_SOFT),
     "warn": (theme.WARN, theme.WARN_SOFT),
@@ -35,15 +30,17 @@ def _alive(widget):
 def _badge(parent, kind):
     """按类型画一枚圆形徽记（对勾 / 感叹号 / 叉 / i）。"""
     color, soft = _TONES.get(kind, _TONES["info"])
-    size = theme.px(parent, 20)
+    size = theme.px(parent, 26)
     canvas = tk.Canvas(parent, width=size, height=size, bg=theme.SURFACE,
                        highlightthickness=0, bd=0, takefocus=0)
     inset = max(1, size // 16)
     stroke = max(1, size // 12)
     canvas.create_oval(inset, inset, size - inset, size - inset,
-                       fill=soft, outline=color, width=stroke)
+                       fill=soft, outline="", width=stroke)
     mid = size / 2.0
-    if kind == "ok":
+    if kind == "ask":
+        theme.draw_icon(canvas, "agent", size * .19, size * .19, size * .62, color)
+    elif kind == "ok":
         canvas.create_line(size * 0.28, size * 0.52, size * 0.44, size * 0.68, size * 0.72, size * 0.34,
                            fill=color, width=stroke, capstyle="round", joinstyle="round")
     elif kind == "bad":
@@ -57,10 +54,10 @@ def _badge(parent, kind):
         canvas.create_oval(mid - stroke / 2, size * 0.68 - stroke / 2,
                            mid + stroke / 2, size * 0.68 + stroke / 2, fill=color, outline=color)
     else:
-        canvas.create_line(mid, size * 0.30, mid, size * 0.56,
+        canvas.create_line(mid, size * 0.44, mid, size * 0.72,
                            fill=color, width=stroke, capstyle="round")
-        canvas.create_oval(mid - stroke / 2, size * 0.70 - stroke / 2,
-                           mid + stroke / 2, size * 0.70 + stroke / 2, fill=color, outline=color)
+        canvas.create_oval(mid - stroke / 2, size * 0.30 - stroke / 2,
+                           mid + stroke / 2, size * 0.30 + stroke / 2, fill=color, outline=color)
     return canvas
 
 
@@ -126,13 +123,14 @@ class _MessageBox(tk.Toplevel):
         surface = theme.SURFACE
         self.configure(bg=surface)
         outer = tk.Frame(self, bg=surface)
-        outer.pack(fill="both", expand=True, padx=24, pady=(20, 18))
+        outer.pack(fill="both", expand=True, padx=theme.px(self, 22), pady=theme.px(self, 19))
         head = tk.Frame(outer, bg=surface)
         head.pack(fill="x")
         self.badge = _badge(head, kind)
         self.badge.pack(side="left", padx=(0, 10))
         tk.Label(head, text=title or "", bg=surface, fg=theme.INK,
-                 font=(theme.FAMILY["body"], 11, "bold"), anchor="w").pack(side="left")
+                 font=theme.font(12, weight="bold"), anchor="w", justify="left",
+                 wraplength=theme.px(self, 392)).pack(side="left")
         if len(str(message)) > 350 or str(message).count("\n") > 8:
             from tkinter.scrolledtext import ScrolledText
             self.text = ScrolledText(outer, width=60, height=14, relief="flat", wrap="char",
@@ -143,18 +141,18 @@ class _MessageBox(tk.Toplevel):
             self.text = tk.Label(outer, text=message, bg=surface, fg=theme.INK_SOFT,
                                  font=(theme.FAMILY["body"], 10), justify="left", anchor="w",
                                  wraplength=theme.px(self, 420))
-        self.text.pack(fill="both", expand=True, pady=(10, 0))
+        self.text.pack(fill="both", expand=True, pady=(theme.px(self, 13), 0))
 
         actions = tk.Frame(outer, bg=surface)
-        actions.pack(fill="x", pady=(18, 0))
+        actions.pack(fill="x", pady=(theme.px(self, 20), 0))
         self.buttons = {}
-        styles = {"primary": "Accent.TButton", "secondary": "CardQuiet.TButton",
+        styles = {"primary": "Accent.TButton", "secondary": "TButton",
                   "ghost": "CardQuiet.TButton"}
         for name, label, role in buttons:
-            button = ttk.Button(actions, text=label, style=styles.get(role, "CardQuiet.TButton"),
+            button = ttk.Button(actions, text=label, width=6, cursor="hand2", style=styles.get(role, "CardQuiet.TButton"),
                                 command=lambda value=name: self.choose(value))
             # 先 pack 的在最右：主操作固定靠右，次要操作依次向左。
-            button.pack(side="right", padx=(8, 0) if self.buttons else 0)
+            button.pack(side="right", padx=(0, theme.px(self, 8)) if self.buttons else 0)
             self.buttons[name] = button
 
         self._default = default
@@ -170,6 +168,7 @@ class _MessageBox(tk.Toplevel):
 
         layout.autofit(self, min_width=360, min_height=170, max_width=760)
         _center_on_parent(self, parent)
+        theme.style_window_caption(self)
         self.deiconify()
         self.lift()
 
@@ -222,7 +221,7 @@ def _open(kind, title, message, buttons, results, *, parent=None, default=None, 
         box = _MessageBox(parent, title, message, kind=kind, buttons=buttons,
                           results=results, default=default, cancel=cancel)
     except tk.TclError:
-        return results.get(default)
+        return results.get(cancel)
     responder = _RESPONDER
     if responder is not None:
         def answer():
@@ -265,8 +264,15 @@ def showerror(title, message="", *, parent=None, **_options):
 
 def askyesno(title, message="", *, parent=None, **_options):
     """是/否；返回 True / False。"""
+    labels = {
+        "发送给模型": ("确认发送", "取消"),
+        "确认工具范围": ("允许本次", "取消"),
+        "让模型出题": ("生成新题", "取消"),
+        "清空偏好": ("清空记录", "取消"),
+    }
+    yes, no = labels.get(title, ("是", "否"))
     return _open("ask", title, message,
-                 [("yes", "是", "primary"), ("no", "否", "secondary")],
+                 [("yes", yes, "primary"), ("no", no, "secondary")],
                  {"yes": True, "no": False}, parent=parent, default="yes", cancel="no")
 
 

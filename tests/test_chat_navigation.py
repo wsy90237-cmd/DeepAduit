@@ -146,6 +146,38 @@ class ChatNavigationTests(unittest.TestCase):
                          "读取鼎信诺账套，用DeepSeek试跑全套底稿，生成银行和往来询证函，负数客商重分类")
         self.assertFalse(app.agent_chat.get("1.0", "end-1c"))
 
+    def test_composer_menu_select_and_close(self):
+        app = self.app
+        app.busy = False
+        app.update()
+        app.permission_picker.invoke()
+        app.update()
+        popup = app.composer_menu
+        self.assertTrue(popup.winfo_ismapped())
+        self.assertLessEqual(popup.winfo_y()+popup.winfo_height(), app.winfo_height())
+        popup.event_generate("<ButtonPress-1>", x=28, y=agent_ui.theme.px(app, 48))
+        app.update()
+        self.assertEqual(app.assistant_permissions.mode, "只读")
+        self.assertIsNone(app.composer_menu)
+
+    def test_general_chat_does_not_interrupt_plain_messages(self):
+        app = self.app
+        app.store = Mock(path=None)
+        app._async = Mock()
+        app.agent_running = app.busy = False
+        with patch.object(agent_ui.ai.DeepSeekClient, "from_store") as connect, patch.object(
+                agent_ui.messagebox, "askyesno", return_value=False) as ask:
+            connect.return_value.key = "synthetic"
+            agent_ui._general_chat(app, "你好")
+            ask.assert_not_called()
+            app._async.assert_called_once()
+            app._async.reset_mock()
+            app.office_root = "synthetic"
+            agent_ui._general_chat(app, "处理文件")
+            ask.assert_called_once()
+            app._async.assert_not_called()
+            app.update()
+
     def test_scroll_cancels_pending_follow(self):
         app = self.app
         chat = app.agent_chat

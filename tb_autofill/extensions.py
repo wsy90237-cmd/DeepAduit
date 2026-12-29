@@ -141,25 +141,89 @@ class Extensions:
 
 
 def manage(app):
-    from tkinter import Toplevel, Listbox, ttk, filedialog, simpledialog, Text
+    import tkinter as tk
+    from tkinter import ttk, filedialog
     from pathlib import Path
-    from . import dialogs, permissions
+    from . import dialogs, permissions, theme
     db = Extensions(app.store.path.with_name("extensions.sqlite3"))
-    win = Toplevel(app)
-    win.title("办公技能与 MCP")
-    ttk.Label(win, text="在「办公」对话中调用。导入只读取 SKILL.md，不安装附带依赖。").pack()
-    listing = Listbox(win, width=70, height=6)
-    listing.pack(fill="x")
-    editor = Text(win, width=72, height=15)
-    editor.pack(fill="both", expand=True)
+    win = tk.Toplevel(app, bg=theme.PAPER)
+    win.title("技能与 MCP")
+    win.transient(app)
+    theme.fit_window(win, 795, 605, min_width=625, min_height=500)
+    frame = tk.Frame(win, bg=theme.PAPER)
+    frame.pack(fill="both", expand=True, padx=theme.px(win, 24), pady=theme.px(win, 18))
+    bar = tk.Frame(frame, bg=theme.PAPER)
+    bar.pack(fill="x")
+    tk.Label(bar, text="技能与 MCP", font=theme.font(16, family="display"),
+             fg=theme.INK, bg=theme.PAPER).pack(side="left")
+    tk.Label(frame, text="办公对话可使用已启用的技能。导入仅读取 SKILL.md，不安装附带依赖。",
+             font=theme.font(10), bg=theme.PAPER, fg=theme.MUTED).pack(anchor="w", pady=(5, 12))
+    catalog = theme.RoundCard(frame, pad=theme.px(win, 12))
+    catalog.pack(fill="x")
+    items = tk.Frame(catalog.body, bg=theme.SURFACE)
+    items.pack(fill="x")
+    listing = tk.Listbox(items, height=5, bg=theme.SURFACE, fg=theme.INK, activestyle="none",
+                         bd=0, highlightthickness=0, font=theme.font(10), exportselection=False,
+                         selectbackground=theme.PAPER_DEEP, selectforeground=theme.INK)
+    theme.grid_tree(listing, items, horizontal=True)
+    actions = tk.Frame(catalog.body, bg=theme.SURFACE)
+    heading = tk.Frame(frame, bg=theme.PAPER)
+    heading.pack(fill="x", pady=(14, 8))
+    tk.Label(heading, text="技能说明", font=theme.font(14, family="display"),
+             fg=theme.INK, bg=theme.PAPER).pack(side="left")
+    card = theme.RoundCard(frame, pad=theme.px(win, 12))
+    card.pack(fill="both", expand=True)
+    editor = tk.Text(card.body, width=1, height=1, bd=0, highlightthickness=0, wrap="char",
+                     bg=theme.SURFACE, fg=theme.INK, font=theme.font(11), spacing2=4, undo=True)
+    theme.grid_tree(editor, card.body)
+
+    def prompt(task):
+        modal = tk.Toplevel(win, bg=theme.PAPER)
+        modal.title(task)
+        modal.transient(win)
+        theme.fit_window(modal, 520, 265 if task == "MCP" else 205, min_width=470, min_height=200)
+        body = tk.Frame(modal, bg=theme.PAPER)
+        body.pack(fill="both", expand=True, padx=22, pady=18)
+        fields = []
+        labels = (("服务名称", "Streamable HTTP 服务地址，不含密钥") if task == "MCP" else
+                  ("固定提交版本的 SKILL.md 链接，确认后从 GitHub 下载",))
+        for title in labels:
+            tk.Label(body, text=title, font=theme.font(10), fg=theme.INK, bg=theme.PAPER).pack(anchor="w")
+            field = ttk.Entry(body, font=theme.font(10))
+            field.pack(fill="x", pady=(4, 10))
+            fields.append(field)
+        result = []
+        def submit(_=None):
+            for entry in fields:
+                if not entry.get().strip():
+                    entry.focus_set()
+                    return
+            result.extend(entry.get().strip() for entry in fields)
+            modal.destroy()
+        theme.Action(body, "继续" if task == "MCP" else "下载", submit, primary=True).pack(side="right")
+        theme.Action(body, "取消", modal.destroy, quiet=True).pack(side="right")
+        modal.bind("<Escape>", lambda _: modal.destroy())
+        modal.bind("<Return>", submit)
+        fields[0].focus_set()
+        modal.grab_set()
+        win.wait_window(modal)
+        return result
+
     entries = []
     def refresh():
         entries[:] = db.sql("SELECT name,source,content,enabled FROM installed")
         listing.delete(0, "end")
+        listing.configure(height=min(5, max(1, len(entries))))
+        if entries:
+            actions.pack(fill="x", pady=(8, 0))
+        else:
+            actions.pack_forget()
+            listing.insert("end", "还没有技能。可以导入文件，也可以在下方编写。")
+            listing.itemconfigure(0, fg=theme.MUTED)
         for name,source,_,enabled in entries:
             listing.insert("end", f"{'启用' if enabled else '停用'} · {name} · {source}")
     def show(event):
-        if listing.curselection():
+        if entries and listing.curselection():
             editor.delete("1.0", "end")
             editor.insert("end", entries[listing.curselection()[0]][2])
     listing.bind("<<ListboxSelect>>", show)
@@ -168,8 +232,8 @@ def manage(app):
             return dialogs.showinfo("暂不可用", "请结束当前任务并切换到标准或高度自主模式。", parent=win)
         try:
             if task in ("停用/启用", "卸载", "撤销授权"):
-                if not listing.curselection():
-                    return
+                if not entries or not listing.curselection():
+                    return dialogs.showinfo("请选择技能", "请先选择要管理的技能或服务。", parent=win)
                 name = entries[listing.curselection()[0]][0]
                 sql = {"卸载":"DELETE FROM installed WHERE name=?",
                        "停用/启用":"UPDATE installed SET enabled=1-enabled WHERE name=?",
@@ -177,8 +241,10 @@ def manage(app):
                 if dialogs.askyesno(task, name, parent=win):
                     db.sql(sql[task], (name,))
             elif task == "MCP":
-                name = simpledialog.askstring(task, "服务名称", parent=win)
-                url = simpledialog.askstring(task, "Streamable HTTP 服务地址，不含密钥", parent=win)
+                values = prompt(task)
+                if not values:
+                    return
+                name, url = values
                 if name and url and dialogs.askyesno(task, f"注册或替换 {name}\n{url}", parent=win):
                     db.register(name, url)
             else:
@@ -190,9 +256,10 @@ def manage(app):
                     with Path(source).open(encoding="utf-8-sig") as handle:
                         body = handle.read(65537)
                 elif task == "GitHub":
-                    source = simpledialog.askstring(task, "粘贴固定提交版本的 SKILL.md 链接，确认后从 GitHub 下载。", parent=win)
-                    if not source:
+                    values = prompt(task)
+                    if not values:
                         return
+                    source = values[0]
                     body = github(source)
                 else:
                     body = editor.get("1.0","end").strip()
@@ -201,9 +268,10 @@ def manage(app):
             refresh()
         except Exception as exc:
             dialogs.showerror("未完成", str(exc), parent=win)
-    bar = ttk.Frame(win)
-    bar.pack()
-    for name in ("本地导入","GitHub","保存编辑","MCP","停用/启用","撤销授权","卸载"):
-        ttk.Button(bar, text=name, command=lambda task=name: change(task)).pack(side="left")
+    for title, task in (("添加 MCP", "MCP"), ("从 GitHub 导入", "GitHub"), ("本地导入", "本地导入")):
+        theme.Action(bar, title, lambda t=task: change(t)).pack(side="right", padx=3)
+    for task in ("停用/启用", "撤销授权", "卸载"):
+        theme.Action(actions, task, lambda t=task: change(t), quiet=True).pack(side="left", padx=2)
+    theme.Action(heading, "保存编辑", lambda: change("保存编辑"), primary=True).pack(side="right")
     editor.insert("end","---\nname: 我的技能\n---\n在这里写操作说明。")
     refresh()

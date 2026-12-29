@@ -46,6 +46,131 @@ def _card(parent, title):
     return outer, body
 
 
+class _Choice(tk.Canvas):
+    """Composer selector with a drawn chevron and a keyboard focus ring."""
+
+    def __init__(self, parent, label, command, *, shield=False):
+        self.command, self.shield = command, shield
+        super().__init__(parent, height=theme.px(parent, 32), bg=CARD, bd=0,
+                         highlightthickness=0, cursor="hand2", takefocus=True)
+        self.set_label(label)
+        self.bind("<Enter>", lambda e: self.itemconfigure("pill", fill=theme.PAPER_DEEP))
+        self.bind("<Leave>", lambda e: self.itemconfigure("pill", fill=theme.SURFACE_ALT))
+        self.bind("<FocusIn>", lambda e: self.itemconfigure("pill", outline=theme.INK_SOFT))
+        self.bind("<FocusOut>", lambda e: self.itemconfigure("pill", outline=BORDER))
+        for key in ("<ButtonRelease-1>", "<Return>", "<space>", "<Down>"):
+            self.bind(key, lambda e: self.invoke())
+
+    def invoke(self):
+        self.command()
+        return "break"
+
+    def set_label(self, label):
+        self.label = label
+        p = lambda n: theme.px(self, n)
+        f = tkfont.Font(root=self, font=theme.font(10))
+        x = p(33 if self.shield else 13)
+        w, y = x + f.measure(label) + p(30), p(16)
+        self.configure(width=w)
+        self.delete("all")
+        theme.rounded_rect(self, 1, 1, w-1, 2*y-1, y, fill=theme.SURFACE_ALT, outline=BORDER, tags="pill")
+        if self.shield:
+            self.create_line(*[p(i) for i in (18,9,24,11,24,16,22,20,18,23,14,20,12,16,12,11,18,9)],
+                             fill=theme.INK_SOFT, width=1.5, joinstyle="round")
+        self.create_text(x, y, anchor="w", text=label, font=theme.font(10), fill=TX)
+        self.create_line(w-p(20), y-p(2), w-p(16), y+p(2), w-p(12), y-p(2),
+                         fill=theme.INK_SOFT, width=1.5, capstyle="round", joinstyle="round")
+
+
+def _popover(anchor, title, options, *, right=False):
+    """Keep the menu inside the client area, including when the composer is at the bottom."""
+    root = anchor.winfo_toplevel()
+    old = getattr(root, "composer_menu", None)
+    if old:
+        old.destroy()
+    p = lambda n: theme.px(root, n)
+    width = min(p(275), root.winfo_width()-p(16))
+    rows = []
+    height = p(36)
+    for name, hint, selected, action in options:
+        size = p(50 if hint else 32)
+        rows.append((height, size, name, hint, selected, action))
+        height += size
+    height += p(8)
+    menu = root.composer_menu = tk.Canvas(root, bg=BG, bd=0, highlightthickness=0, takefocus=True)
+    x = anchor.winfo_rootx() - root.winfo_rootx()
+    if right:
+        x += anchor.winfo_width() - width
+    y = anchor.winfo_rooty() - root.winfo_rooty()
+    if y + anchor.winfo_height() + height + p(12) > root.winfo_height() and y >= height + p(12):
+        y -= height + p(6)
+    else:
+        y += anchor.winfo_height() + p(6)
+    y = max(p(6), min(y, root.winfo_height()-height-p(6)))
+    menu.place(x=max(p(6), min(x, root.winfo_width()-width-p(6))), y=y, width=width, height=height)
+    menu.tk.call("raise", menu._w)
+    theme.rounded_rect(menu, 1, 1, width-2, height-2, p(17), fill=CARD, outline=theme.HAIRLINE_STRONG)
+    menu.create_text(p(18), p(19), text=title, font=theme.font(9), anchor="w", fill=SEC)
+    active = next((i for i, row in enumerate(rows) if row[4]), 0)
+    for i, (top, size, name, hint, selected, action) in enumerate(rows):
+        theme.rounded_rect(menu, p(7), top, width-p(7), top+size, p(10),
+                           fill=theme.PAPER_DEEP if active == i else CARD, outline="", tags=f"row{i}")
+        menu.create_text(p(18), top + (p(15) if hint else size/2), text=name,
+                         font=theme.font(10), fill=TX, anchor="w")
+        if hint:
+            menu.create_text(p(18), top+p(35), text=hint, font=theme.font(9), fill=SEC, anchor="w")
+        if selected:
+            mid = top + size/2
+            menu.create_line(width-p(33), mid, width-p(29), mid+p(4), width-p(21), mid-p(5),
+                             fill=TX, width=2, capstyle="round", joinstyle="round")
+
+    def highlight(index):
+        nonlocal active
+        menu.itemconfigure(f"row{active}", fill=CARD)
+        active = index % len(rows)
+        menu.itemconfigure(f"row{active}", fill=theme.PAPER_DEEP)
+        return "break"
+
+    def close(event=None):
+        menu.destroy()
+        anchor.focus_set()
+        return "break"
+
+    def select(event=None):
+        close()
+        rows[active][-1]()
+        return "break"
+
+    def pointer(event):
+        for i, (top, size, *_) in enumerate(rows):
+            if top <= event.y < top+size:
+                highlight(i)
+                if event.type == tk.EventType.ButtonPress:
+                    return select()
+                menu.configure(cursor="hand2")
+                return
+        menu.configure(cursor="")
+
+    def outside(event):
+        if event.widget not in (menu, anchor):
+            menu.destroy()
+
+    binding = root.bind("<ButtonPress-1>", outside, add="+")
+    def cleanup(event):
+        root.unbind("<ButtonPress-1>", binding)
+        root.composer_menu = None
+    menu.bind("<Destroy>", cleanup)
+    menu.bind("<FocusOut>", lambda e: menu.destroy())
+    menu.bind("<Motion>", pointer)
+    menu.bind("<ButtonPress-1>", pointer)
+    menu.bind("<Escape>", close)
+    menu.bind("<Down>", lambda e: highlight(active+1))
+    menu.bind("<Up>", lambda e: highlight(active-1))
+    menu.bind("<Return>", select)
+    menu.bind("<space>", select)
+    menu.focus_set()
+
+
 def build(app):
     """对话式审计 Agent：中间对话，右侧本次任务与产物。"""
     page = app.pages["agent"]
@@ -257,7 +382,7 @@ def build(app):
         composer.delete("outline")
         outline = "#D8D4CB" if composer.focus_get() is app.agent_input else BORDER
         theme.rounded_rect(composer, 1, 1, composer.winfo_width() - 1, composer.winfo_height() - 1,
-                           theme.px(app, 31), fill=CARD, outline=outline, tags="outline")
+                           theme.px(app, 19), fill=CARD, outline=outline, tags="outline")
 
     composer.bind("<Configure>", draw_composer, add="+")
     for surface in (composer, editor):
@@ -290,19 +415,6 @@ def build(app):
                          activeforeground=TX, bd=0, highlightthickness=0, padx=7, pady=5,
                          font=theme.font(10), cursor="hand2")
 
-    def popup(widget, options):
-        menu = tk.Menu(widget, tearoff=False, font=theme.font(10))
-        for label, action in options:
-            if action:
-                menu.add_command(label=label, command=action)
-            else:
-                menu.add_separator()
-        try:
-            menu.tk_popup(widget.winfo_rootx(), widget.winfo_rooty()+widget.winfo_height())
-        finally:
-            menu.grab_release()
-            menu.destroy()
-
     def attachment_options():
         actions = [("添加账表或模板…", lambda: ledger_chat.browse(app)),
                    ("分析单个文件…", select_file),
@@ -320,7 +432,8 @@ def build(app):
     app.attachment_options = attachment_options
 
     def add():
-        popup(plus, attachment_options())
+        options = [(name.rstrip("…"), "", False, action) for name, action in attachment_options() if action]
+        _popover(plus, "添加与工具", options)
 
     plus = theme.Action(buttons, "", add, icon="plus", quiet=True)
     plus.pack(side="left")
@@ -332,35 +445,45 @@ def build(app):
         if app.busy or app.agent_running or app.agent_prompt_active:
             return
         app.assistant_permissions.select(mode)
-        modes.configure(text=mode + "  ▾")
+        modes.set_label(mode)
 
-    modes = flat("标准  ▾", lambda: popup(modes, [(m, lambda value=m: choose_mode(value))
-                                                  for m in permissions.MODES]))
-    modes.pack(side="left")
+    def mode_menu():
+        descriptions = {"只读": "查看资料，不改动文件", "标准": "可新建文件，重要操作先确认",
+                        "高度自主": "允许移动文件和操作桌面"}
+        _popover(modes, "操作权限", [(m, descriptions[m], m == app.assistant_permissions.mode,
+                                      lambda value=m: choose_mode(value)) for m in permissions.MODES])
+
+    modes = _Choice(buttons, "标准", mode_menu, shield=True)
+    modes.pack(side="left", padx=4)
     app.permission_picker = modes
 
-    def model_label():
-        model = store.data.get("model") or settings.MODELS[0]
+    def model_label(model):
         label = {"deepseek-flash": "DeepSeek Flash", "deepseek-v4-pro": "DeepSeek V4 Pro"}.get(model, model)
-        return (label if len(label) <= 20 else label[:18]+"…")+"  ▾"
+        return label if len(label) <= 22 else label[:19]+"…"
 
     def choose_model(model):
-        if app.busy or app.agent_running:
+        if app.busy or app.agent_running or app.agent_prompt_active:
             return
         try:
             store.save_model(model)
         except (settings.SettingsError, OSError) as exc:
             messagebox.showerror("切换失败", str(exc), parent=app)
-        picker.configure(text=model_label())
+        app.sync_model_label()
         _refresh_send_preview(app, app.loaded_subject)
 
     if store:
-        models = dict.fromkeys((store.data.get("model") or settings.MODELS[0], *settings.MODELS))
+        def current_model():
+            return store.data.get("model") or settings.MODELS[0]
+
+        models = dict.fromkeys((current_model(), *settings.MODELS))
         def model_menu():
-            models[store.data["model"]] = None
-            popup(picker, [(m, lambda value=m: choose_model(value)) for m in models])
-        picker = flat(model_label(), model_menu)
-        app.sync_model_label = lambda: picker.configure(text=model_label())
+            models[current_model()] = None
+            host = urlsplit(store.data.get("base_url") or settings.DEFAULT_BASE_URL).netloc
+            options = [(model_label(m), "", m == current_model(),
+                        lambda value=m: choose_model(value)) for m in models]
+            _popover(picker, "模型  ·  " + host[:26], options, right=True)
+        picker = app.model_picker = _Choice(buttons, model_label(current_model()), model_menu)
+        app.sync_model_label = lambda: picker.set_label(model_label(current_model()))
 
     def toggle_preview():
         if app.agent_send_preview.winfo_manager():
@@ -370,6 +493,7 @@ def build(app):
         _refresh_send_preview(app, app.loaded_subject)
 
     app.agent_scope_btn = flat("发送范围", toggle_preview)
+    app.agent_scope_btn.configure(font=theme.font(9), fg=SEC)
     app.agent_start_btn = theme.Action(buttons, "", lambda: _send(app), icon="send", primary=True)
     app.agent_start_btn.pack(side="right")
     if store:
@@ -1718,12 +1842,13 @@ def _general_chat(app, text):
         app.office_btn.pack_forget()
     if archive and history and key != "general":
         preview += "\n包含本项目历史，可能涉及客户和金额。"
-    consent = (client.base_url, client.model, thread if archive else None, style)
-    ordinary = archive and key == "general" and not root
-    if (not ordinary or getattr(app, "chat_consent", None) != consent) and not messagebox.askyesno(
-            "发送给模型", preview + ("\n此对话后续普通消息及历史将发送至同一模型。切换模型或新建对话后会重新确认。" if ordinary else ""), parent=app):
+    ordinary = not root and not app.loaded_subject and (not archive or key == "general")
+    previous = db.destination(key, thread) if archive and history else ""
+    if previous and previous != client.base_url:
+        preview += "\n将把旧对话内容发给另一项模型服务。"
+        ordinary = False
+    if not ordinary and not messagebox.askyesno("发送给模型", preview, parent=app):
         return _append_message(app, "agent", "已取消，消息未发送。")
-    app.chat_consent = consent if ordinary else None
     created = []
     cancelled = app.general_cancel = threading.Event()
     app.agent_stop_btn.pack(side="right")
@@ -1735,7 +1860,13 @@ def _general_chat(app, text):
         if cancelled.is_set():
             return _append_message(app, "agent", "已停止接收回复。")
         if isinstance(value, Exception):
-            return _append_message(app, "warning", str(value) if isinstance(value, ai.AIError) else "模型请求失败，请检查连接。")
+            reason = str(value) if isinstance(value, ai.AIError) else "模型请求失败，请检查连接。"
+            if ordinary and not app.loaded_subject and not app.agent_input.get("1.0", "end-1c"):
+                app.agent_input.insert("1.0", text)
+                if reason.startswith("模型服务异常"):
+                    reason = "模型服务暂时没有响应。"
+                reason += " 原消息已放回输入框，可以重新发送。"
+            return _append_message(app, "warning", reason)
         reply = agent_module.clean_chat_text(value, client.key)
         if archive:
             if memory_store.scope(app) != key:
@@ -2229,14 +2360,7 @@ def _recent(app):
         while len(title) > 1 and font.measure(title) > theme.px(app, 150):
             title = title[:-2] + "…"
         active = thread == getattr(app, "memory_thread", None)
-        bg = theme.RAIL_ACTIVE if active else theme.RAIL
-        button = tk.Button(rail, text=title, anchor="w", font=theme.font(10), fg=theme.INK_SOFT,
-                           bg=bg, activebackground=theme.RAIL_HOVER, bd=0, relief="flat",
-                           cursor="hand2", highlightthickness=0, padx=9, pady=7,
-                           command=lambda value=thread: resume(value))
-        button.pack(fill="x", pady=1)
-        button.bind("<Enter>", lambda e: e.widget.configure(bg=theme.RAIL_HOVER))
-        button.bind("<Leave>", lambda e, original=bg: e.widget.configure(bg=original))
+        workspace.recent_item(rail, title, lambda value=thread: resume(value), active).pack(fill="x", pady=1)
 
 
 def _clear(app):
@@ -2260,9 +2384,8 @@ def _clear(app):
         app.office_root = app.office_attachment = None
         app.office_btn.configure(text="办公")
     if getattr(app, "permission_picker", None):
-        app.permission_picker.configure(text="标准  ▾")
+        app.permission_picker.set_label("标准")
         app.assistant_permissions.select("标准")
-    app.chat_consent = None
     app.general_history = []
     _recent(app)
     app.agent_chat_turns = []
@@ -2342,9 +2465,15 @@ def _refresh_send_preview(app, subject):
         host, description = _scope_preview(app, _request_scope(objective, stages, template_possible))
         label = f"{host[:28]}{'…' if len(host) > 28 else ''} · 发送范围"
     arrow = "▴" if preview.winfo_manager() else "▾"
+    if label == "通用对话" and not subject:
+        # Preview in place before Enter. Keep the composer the same height while typing.
+        host = urlsplit(store.data.get("base_url") or settings.DEFAULT_BASE_URL).netloc
+        label = f"{host}  ·  消息、历史与偏好"
     if draft or subject or getattr(app, "office_root", None):
         if app.agent_composer.winfo_width() < theme.px(app, 515):
             label = "范围"
+        elif len(label) > 32:
+            label = label[:26] + "…"
         button.configure(text=f"{label} {arrow}")
         if not button.winfo_manager():
             button.pack(side="left")
@@ -2368,7 +2497,6 @@ def refresh(app):
             # 首页不暗中继承上次关闭前的聊天，点左侧标题才会恢复原文。
             from uuid import uuid4
             app.memory_scope, app.memory_thread = "general", uuid4().hex
-            app.chat_consent = None
         app._recent_subject = subject
         _recent(app)
     if hasattr(app, "sync_model_label"):

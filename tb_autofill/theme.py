@@ -1,6 +1,6 @@
 """界面设计令牌与通用部件（Claude 式暖白纸面）。
 
-暖白画布、墨色正文、衬线标题与单一陶土色强调；卡片只用发丝边框，
+暖白画布、墨色正文、近黑主操作与陶土色强调。卡片只用发丝边框，
 不用投影与渐变。克制的目的是让金额与结论成为页面上唯一抢眼的东西。
 """
 
@@ -14,22 +14,24 @@ from tkinter import ttk
 
 # ---------- 颜色令牌 ----------
 PAPER = "#FAF9F5"
-PAPER_DEEP = "#EEECE5"
+PAPER_DEEP = "#EEEDE8"
 SURFACE = "#FFFFFF"
 SURFACE_ALT = "#F6F5F0"
-INK = "#292620"
-INK_SOFT = "#49443C"
-MUTED = "#625C52"
-HAIRLINE = "#E5E1D8"
-HAIRLINE_STRONG = "#CCC4B8"
+INK = "#201F1D"
+PRIMARY = "#1B1B1A"
+PRIMARY_HOVER = "#353432"
+INK_SOFT = "#41403C"
+MUTED = "#67655F"
+HAIRLINE = "#E4E2DC"
+HAIRLINE_STRONG = "#C8C6BE"
 
 ACCENT = "#A94D34"
 ACCENT_DARK = "#943F29"
 ACCENT_SOFT = "#F4E7DF"
 
-RAIL = "#F2F0E9"
+RAIL = "#F3F2ED"
 RAIL_HOVER = "#EAE7DF"
-RAIL_ACTIVE = "#E6E2D9"
+RAIL_ACTIVE = "#E5E4DD"
 
 OK, WARN, BAD, INFO = "#2F7552", "#8D6414", "#A33A2F", "#3E5F7A"
 OK_SOFT, WARN_SOFT, BAD_SOFT, INFO_SOFT = "#EAF4EE", "#FBF1DD", "#FAE9E5", "#EBF1F7"
@@ -67,6 +69,52 @@ def guard_window_timers(window):
     window._attesta_timer_guard = True
 
 
+def _control_surfaces(root, style):
+    """只绘制可伸缩的圆角底图。文字、选择、键盘与输入法仍由 ttk 处理。"""
+    if "Paper.border" in style.element_names():
+        return
+    from PIL import Image, ImageDraw, ImageTk
+    radius = px(root, 9)
+    side = radius * 2 + 3
+    images = root._surface_images = {}
+
+    def plate(fill, stroke):
+        key = fill, stroke
+        if key not in images:
+            size = side * 4
+            image = Image.new("RGBA", (size, size))
+            ImageDraw.Draw(image).rounded_rectangle(
+                (0, 0, size - 1, size - 1), radius * 4, fill, stroke, width=4)
+            images[key] = ImageTk.PhotoImage(image.resize((side, side), Image.Resampling.LANCZOS), master=root)
+        return images[key]
+
+    def surface(name, fill, edge, hover, focus):
+        style.element_create(name, "image", plate(fill, edge),
+                             ("disabled", plate(PAPER_DEEP, PAPER_DEEP)),
+                             ("focus", plate(fill, focus)),
+                             ("active", plate(hover, HAIRLINE_STRONG if edge == HAIRLINE else hover)),
+                             border=radius + 1, padding=1, sticky="nsew")
+
+    surface("Paper.border", SURFACE, HAIRLINE, SURFACE_ALT, INK_SOFT)
+    surface("Primary.border", PRIMARY, PRIMARY, PRIMARY_HOVER, ACCENT)
+    surface("Quiet.border", None, None, PAPER_DEEP, INK_SOFT)
+    surface("Paper.field", SURFACE_ALT, HAIRLINE, SURFACE, INK_SOFT)
+    for name, border in (("TButton", "Paper"), ("Accent.TButton", "Primary"),
+                         ("Ghost.TButton", "Quiet"), ("Quiet.TButton", "Quiet"),
+                         ("CardQuiet.TButton", "Quiet")):
+        style.layout(name, [(border + ".border", {"sticky": "nswe", "children": [
+            ("Button.padding", {"sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]})]})])
+    style.layout("TEntry", [("Paper.field", style.layout("TEntry")[0][1])])
+    arrow = Image.new("RGBA", (side * 4, side * 4))
+    ImageDraw.Draw(arrow).line([(side, 1.55 * side), (2 * side, 2.55 * side), (3 * side, 1.55 * side)],
+                               fill=INK_SOFT, width=px(root, 5), joint="curve")
+    images["arrow"] = ImageTk.PhotoImage(arrow.resize((side, side), Image.Resampling.LANCZOS), master=root)
+    style.element_create("Paper.downarrow", "image", images["arrow"])
+    style.layout("TCombobox", [("Paper.field", {"sticky": "nswe", "children": [
+        ("Paper.downarrow", {"side": "right", "sticky": "ns"}),
+        ("Combobox.padding", {"sticky": "nswe", "children": [("Combobox.textarea", {"sticky": "nswe"})]})]})])
+
+
 def install(root):
     """解析本机字体并安装 ttk 样式；重复调用只更新一次。"""
     guard_window_timers(root)
@@ -102,6 +150,7 @@ def install(root):
             continue
     style = ttk.Style(root)
     style.theme_use("clam")
+    _control_surfaces(root, style)
     style.configure(".", font=(FAMILY["body"], 11), background=PAPER, foreground=INK)
     style.configure("TFrame", background=PAPER)
     style.configure("TLabel", background=PAPER, foreground=INK)
@@ -137,10 +186,10 @@ def install(root):
                     bordercolor=HAIRLINE, lightcolor=HAIRLINE, darkcolor=HAIRLINE, arrowcolor=MUTED,
                     padding=(10, 6), relief="flat", font=(FAMILY["body"], 11))
     style.map("TMenubutton", background=[("active", SURFACE_ALT)], bordercolor=[("active", HAIRLINE_STRONG)])
-    style.configure("Accent.TButton", background=ACCENT, foreground="#FFFFFF", borderwidth=0,
-                    padding=(16, 8), font=(FAMILY["body"], 11))
-    style.map("Accent.TButton", background=[("pressed", ACCENT_DARK), ("active", ACCENT_DARK)],
-              foreground=[("disabled", "#E7C3B4")])
+    style.configure("Accent.TButton", background=SURFACE, foreground="#FFFFFF", borderwidth=0,
+                    padding=(14, 7), font=(FAMILY["body"], 11))
+    style.map("Accent.TButton", background=[("pressed", SURFACE), ("active", SURFACE)],
+              foreground=[("disabled", MUTED)])
     style.configure("Ghost.TButton", background=SURFACE, foreground=ACCENT, borderwidth=0,
                     padding=(8, 4))
     style.map("Ghost.TButton", background=[("active", ACCENT_SOFT)], foreground=[("disabled", MUTED)])
@@ -154,13 +203,14 @@ def install(root):
     style.configure("Treeview", background=SURFACE, fieldbackground=SURFACE, foreground=INK,
                     borderwidth=0, rowheight=px(root, ROW_HEIGHT), font=(FAMILY["body"], 11))
     style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
-    style.configure("Treeview.Heading", background=SURFACE, foreground=MUTED, relief="flat",
+    style.configure("Treeview.Heading", anchor="w", background=SURFACE_ALT, foreground=INK_SOFT, relief="flat",
+                    bordercolor=SURFACE_ALT, darkcolor=SURFACE_ALT, lightcolor=SURFACE_ALT, borderwidth=0,
                     font=(FAMILY["body"], 10, "bold"), padding=(8, 8))
-    style.map("Treeview.Heading", background=[("active", SURFACE_ALT)])
+    style.map("Treeview.Heading", background=[("active", PAPER_DEEP)])
     style.map("Treeview", background=[("selected", ACCENT_SOFT)], foreground=[("selected", INK)])
     # clam 自带的槽色与箭头会盖掉 troughcolor，这里显式声明，滚动条才和纸面一致。
     for bar in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
-        style.configure(bar, background=HAIRLINE, troughcolor=PAPER, bordercolor=HAIRLINE,
+        style.configure(bar, background=HAIRLINE, troughcolor=SURFACE_ALT, bordercolor=SURFACE_ALT,
                         darkcolor=HAIRLINE, lightcolor=PAPER, arrowcolor=MUTED, gripcount=0,
                         borderwidth=0, relief="flat", arrowsize=px(root, 12), width=px(root, 9))
         style.map(bar, background=[("active", HAIRLINE_STRONG), ("pressed", HAIRLINE_STRONG)],
@@ -373,22 +423,27 @@ def soft_for(status):
 
 
 class RoundCard(tk.Frame):
-    """纸面卡片：发丝边框 + 内边距，内容用普通 Frame 承载，高度随内容自然展开。
-
-    Tk 没有原生圆角容器，这里选择「直角 + 1px 边框」的克制做法：
-    在任何字体与缩放下都不会出现圆角遮不住内容、或高度测量失败的问题。
-    """
+    """圆角底图不参与布局，尺寸由正文和留白决定。"""
 
     def __init__(self, parent, *, pad=18, bg=SURFACE, hover=False):
-        super().__init__(parent, bg=bg, bd=0, highlightthickness=1,
-                         highlightbackground=HAIRLINE, highlightcolor=HAIRLINE)
-        self._border, self._hover = HAIRLINE, hover
+        paper = parent.cget("bg") if isinstance(parent, (tk.Frame, tk.Canvas, tk.Toplevel, tk.Tk)) else PAPER
+        super().__init__(parent, bg=paper, bd=0, highlightthickness=1,
+                         highlightbackground=paper, highlightcolor=paper)
+        plate = tk.Canvas(self, bg=paper, bd=0, highlightthickness=0, takefocus=False)
+        plate.place(relwidth=1, relheight=1)
         self.body = tk.Frame(self, bg=bg)
+        pad = max(6, pad)
         self.body.pack(fill="both", expand=True, padx=pad, pady=pad)
+
+        def draw(event):
+            plate.delete("card")
+            rounded_rect(plate, 0, 0, event.width - 1, event.height - 1, min(px(self, 16), pad * 2),
+                         fill=bg, outline=HAIRLINE, tags="card")
+
+        plate.bind("<Configure>", draw)
         if hover:
-            for widget in (self, self.body):
-                widget.bind("<Enter>", lambda _event: self.configure(highlightbackground=ACCENT), add="+")
-                widget.bind("<Leave>", lambda _event: self.configure(highlightbackground=HAIRLINE), add="+")
+            self.bind("<Enter>", lambda _event: plate.itemconfigure("card", outline=HAIRLINE_STRONG))
+            self.bind("<Leave>", lambda _event: plate.itemconfigure("card", outline=HAIRLINE))
 
 
 def _mix(start, end, ratio):
@@ -571,10 +626,16 @@ def draw_icon(canvas, name, x, y, size, color, *, tag="icon"):
 def rounded_rect(canvas, x1, y1, x2, y2, radius, **options):
     """Canvas 上的圆角矩形（平滑多边形）；用于导航选中态、标签与进度条。"""
     radius = max(0, min(radius, (x2 - x1) / 2, (y2 - y1) / 2))
-    points = (x1 + radius, y1, x2 - radius, y1, x2, y1, x2, y1 + radius,
-              x2, y2 - radius, x2, y2, x2 - radius, y2, x1 + radius, y2,
-              x1, y2, x1, y2 - radius, x1, y1 + radius, x1, y1)
-    return canvas.create_polygon(points, smooth=True, splinesteps=12, **options)
+    # Sample quarter circles directly. Tk spline smoothing halves the apparent radius.
+    r = radius
+    points = []
+    arc = ((1, 0), (.981, .195), (.924, .383), (.831, .556), (.707, .707),
+           (.556, .831), (.383, .924), (.195, .981), (0, 1))
+    for x, y, dx, dy in ((x2-r, y2-r, 1, 1), (x1+r, y2-r, -1, 1),
+                         (x1+r, y1+r, -1, -1), (x2-r, y1+r, 1, -1)):
+        for a, b in arc if dx == dy else reversed(arc):
+            points.extend((x + dx*r*a, y + dy*r*b))
+    return canvas.create_polygon(points, **options)
 
 
 class Action(tk.Canvas):
@@ -590,18 +651,18 @@ class Action(tk.Canvas):
         super().__init__(parent, width=width, height=height, bg=parent.cget("bg"), bd=0,
                          highlightthickness=0, cursor="hand2", takefocus=1)
         self.command = command
-        base = "#C66548" if icon == "send" else ACCENT if primary else parent.cget("bg") if quiet else SURFACE
+        base = PRIMARY if primary else parent.cget("bg") if quiet else SURFACE_ALT
         edge = "" if primary or quiet else HAIRLINE
         ink = SURFACE if primary else INK_SOFT
         shape = rounded_rect(self, 1, 1, width - 1, height - 1, px(self, 10) if primary else height / 2,
                              fill=base, outline=edge)
         if icon:
-            draw_icon(self, icon, left, (height - size) / 2, size, ink if primary or quiet else ACCENT)
+            draw_icon(self, icon, left, (height - size) / 2, size, ink)
         if text:
             self.create_text(offset, height / 2, text=text, anchor="w", font=label_font, fill=ink)
-        self.bind("<Enter>", lambda e: self.itemconfigure(shape, fill=ACCENT_DARK if primary else PAPER_DEEP))
+        self.bind("<Enter>", lambda e: self.itemconfigure(shape, fill=PRIMARY_HOVER if primary else PAPER_DEEP))
         self.bind("<Leave>", lambda e: self.itemconfigure(shape, fill=base))
-        self.bind("<FocusIn>", lambda e: self.itemconfigure(shape, outline=INK))
+        self.bind("<FocusIn>", lambda e: self.itemconfigure(shape, outline=ACCENT if primary else INK))
         self.bind("<FocusOut>", lambda e: self.itemconfigure(shape, outline=edge))
         for event in ("<ButtonRelease-1>", "<Return>", "<space>"):
             self.bind(event, lambda e: self.invoke())
