@@ -203,6 +203,27 @@ class DeepSeekClient:
             raise AIError("模型 ID 不能为空，且最多 64 个字符。")
         self.key, self.model = key.strip(), model.strip()
         self.transport = transport
+        # V2-N：最近一次模型请求实际返回的 usage；服务未返回时为 None（记为未知，不估算）。
+        self.last_usage = None
+
+        self.request_usage = []
+
+    def _begin_attempt(self):
+        self.last_usage = None
+        self.request_usage.append(None)
+
+    def _remember_usage(self, response):
+        usage = response.get("usage") if isinstance(response, dict) else None
+        clean = {}
+        if isinstance(usage, dict):
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                value = usage.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    clean[key] = value
+        self.last_usage = clean if len(clean) == 3 else None
+        if self.request_usage:
+            self.request_usage[-1] = self.last_usage
+        return self.last_usage
 
     @classmethod
     def from_store(cls, store):
@@ -256,10 +277,15 @@ class DeepSeekClient:
         return f"{text}{'：' + detail if detail else ''}"
 
     def _request(self, path, payload=None, *, timeout=None):
+        self.last_usage = None
         if payload is not None and self.base_url not in {DEFAULT_BASE_URL, DEFAULT_BASE_URL + "/v1"}:
             payload = {k: v for k, v in payload.items() if k != "thinking"}
         if self.transport:
-            return self.transport(path, payload)
+            self._begin_attempt()
+            result = self.transport(path, payload)
+            if isinstance(result, dict):
+                self._remember_usage(result)
+            return result
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
         host, port, _base = netdiag.endpoint_parts(self.base_url)
         proxy, _source = netdiag.resolve_proxy(self.base_url + path)
@@ -273,11 +299,14 @@ class DeepSeekClient:
             "Authorization": "Bearer " + self.key, "Content-Type": "application/json", "Accept": "application/json",
         })
         try:
+            self._begin_attempt()
             with opener.open(request, timeout=timeout or netdiag.READ_TIMEOUT) as response:
                 raw = response.read(2_000_001)
                 if len(raw) > 2_000_000:
                     raise AIError("AI 返回过大，请减少本次选中的条目")
-                return json.loads(raw)
+                parsed = json.loads(raw)
+                self._remember_usage(parsed)
+                return parsed
         except AIError:
             raise
         except urllib.error.HTTPError as exc:
@@ -499,6 +528,7 @@ class DeepSeekClient:
                    "temperature": temperature, "max_tokens": 2048}
         self._aborted = False
         self._response = None
+        self.last_usage = None
 
         def stopped():
             return self._aborted or (cancel is not None and cancel.is_set())
@@ -514,8 +544,10 @@ class DeepSeekClient:
         check()
         if self.transport:
             try:
+                self._begin_attempt()
                 result = self.transport("/chat/completions", payload)
                 if isinstance(result, dict):
+                    self._remember_usage(result)
                     reply = self._reply_text(result)
                     emit(reply)
                     return reply
@@ -543,6 +575,7 @@ class DeepSeekClient:
                 payload, ensure_ascii=False).encode("utf-8"), headers={
                     "Authorization": "Bearer " + self.key, "Content-Type": "application/json",
                     "Accept": "text/event-stream"})
+            self._begin_attempt()
             with opener.open(request, timeout=netdiag.READ_TIMEOUT) as response:
                 self._response = response
                 check()
@@ -551,7 +584,9 @@ class DeepSeekClient:
                     raw = response.read(2_000_001)
                     if len(raw) > 2_000_000:
                         raise AIError("AI 返回过大，请减少本次选中的条目")
-                    reply = self._reply_text(json.loads(raw))
+                    parsed = json.loads(raw)
+                    self._remember_usage(parsed)
+                    reply = self._reply_text(parsed)
                     emit(reply)
                     return reply
                 return self._consume_stream(response, emit, check, cancel, host=host)
@@ -574,6 +609,7 @@ class DeepSeekClient:
 
     def _consume_stream(self, chunks, emit, check, cancel, *, host=""):
         parts, finished, size = [], False, 0
+        usage = None
         try:
             for event in sse_events(chunks):
                 check()
@@ -587,6 +623,9 @@ class DeepSeekClient:
                     raise AIError("模型服务返回了无法解析的内容，本地结果未改变。") from None
                 if not isinstance(data, dict):
                     continue
+                if isinstance(data.get("usage"), dict):
+                    # 有的服务在最后一个数据块才给 usage（choices 为空）；先记下，等结束再确认。
+                    usage = data["usage"]
                 choices = data.get("choices")
                 if not isinstance(choices, list) or not choices:
                     continue
@@ -616,6 +655,8 @@ class DeepSeekClient:
         reply = "".join(parts).strip()
         if not finished or not reply:
             raise AIError("回复不完整，请缩短问题或检查模型配置。")
+        if usage is not None:
+            self._remember_usage({"usage": usage})
         return reply
 
     def converse(self, question, history=None, context=None):

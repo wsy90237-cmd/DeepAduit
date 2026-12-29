@@ -15,7 +15,9 @@ from pathlib import Path
 
 from . import sheets
 
-FIXED_TODAY = date(2026, 12, 30)
+def local_today():
+    return date.today()
+
 
 # 五类列的候选词（按优先级），同一类命中多个不同列名即为歧义，交给用户点选。
 ROLES = {
@@ -104,6 +106,10 @@ def _inspect(path):
 def _find_column(columns, role):
     """返回 (唯一列名 | None, 候选列名列表)。同一类命中多个不同列名即歧义，不猜。"""
     names = [c["name"] if isinstance(c, dict) else str(c) for c in columns]
+    if role == "amount":
+        hits = [n for n in names if any(word in n for word in ROLES[role])]
+        if len(hits) > 1:
+            return None, hits
     for word in ROLES[role]:
         hits = [n for n in names if n == word]
         if len(hits) == 1:
@@ -130,6 +136,11 @@ def detect(path, header_row=None):
                 mapping[role] = hit
             elif options:
                 candidates[role] = options
+        currency = [n for n in columns if n in ("币种", "货币", "货币代码")]
+        if len(currency) == 1:
+            mapping["currency"] = currency[0]
+        elif currency:
+            candidates["currency"] = currency
         found.append({"name": sheet["name"], "header_row": sheet["header_row"], "columns": columns,
                       "preview": sheet["preview"], "mapping": mapping, "candidates": candidates,
                       "duplicates": sheet["duplicates"], "hidden": sheet["hidden"]})
@@ -155,7 +166,7 @@ def parse_date(value):
 
 def business_day(text, today=None):
     """从口语里取业务日：今天/明天/昨天/具体日期。默认今天。"""
-    today = today or FIXED_TODAY
+    today = today or local_today()
     text = normalize(text)
     for word, offset in (("今天", 0), ("今日", 0), ("明天", 1), ("明日", 1), ("昨天", -1), ("昨日", -1)):
         if word in text:
@@ -174,14 +185,17 @@ def business_day(text, today=None):
 def classify(kind, status):
     k = normalize(kind)
     s = normalize(status)
-    if any(w in k for w in TYPE_REFUND) or any(w in s for w in STATUS_REFUNDED):
+    if s in STATUS_REFUNDED:
         return "refund"
-    if any(w in k for w in TYPE_DELIVERY):
-        return "delivery"
-    if any(w in s for w in STATUS_UNPAID):
+    if k in TYPE_REFUND:
+        return "unknown"
+    if s in STATUS_UNPAID:
         return "unpaid"
-    if any(w in s for w in STATUS_PAID):
-        return "paid"
+    if s in STATUS_PAID:
+        if k in TYPE_DELIVERY:
+            return "delivery"
+        if k in TYPE_PAID:
+            return "paid"
     return "unknown"
 
 
@@ -191,10 +205,11 @@ def _fmt(value):
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def compute(path, sheet, mapping, day, *, exclude=(), today=FIXED_TODAY):
+def compute(path, sheet, mapping, day, *, exclude=(), today=None):
     """按收款口径计算；exclude 为本次排除的类别（如 {"delivery"}）。返回结构化结果，含对应行与待核。"""
     from openpyxl import load_workbook
 
+    today = today or local_today()
     day = day or today
     book = load_workbook(Path(path), read_only=True, data_only=False, keep_links=False)
     try:
@@ -215,7 +230,7 @@ def compute(path, sheet, mapping, day, *, exclude=(), today=FIXED_TODAY):
         raw_date = values.get(cols["date"])
         when = parse_date(raw_date)
         if when is None:
-            if normalize(raw_date):
+            if any(v is not None for v in values.values()):
                 pending.append({"row": number, "reason": "日期无法识别",
                                 "values": {k: "" if v is None else str(v) for k, v in values.items()}})
             continue
@@ -235,20 +250,37 @@ def compute(path, sheet, mapping, day, *, exclude=(), today=FIXED_TODAY):
                "kind": "" if kind_raw is None else str(kind_raw),
                "status": "" if status_raw is None else str(status_raw),
                "amount": None if raw_amount is None else str(raw_amount), "category": kind}
+        row["order"] = row["order"].strip()
+        if not row["order"] or cols["order"] in formulas:
+            row["pending"] = "订单号缺失或为公式"
+            pending.append(row)
+            continue
+        seen_orders[row["order"]] = seen_orders.get(row["order"], 0) + 1
         if cols["amount"] in formulas:
             row["pending"] = "金额是公式，未计算"
             pending.append(row)
             continue
         amount = _money(raw_amount)
-        if amount is None:
+        if amount is None or not amount.is_finite():
             row["pending"] = "金额为空或不是数字"
             pending.append(row)
             continue
         currency = values.get(cols["currency"]) if cols.get("currency") else None
-        if currency not in (None, ""):
-            currencies.add(normalize(currency))
+        if cols.get("currency"):
+            unit = normalize(currency).upper()
+            if unit in ("人民币", "元", "RMB"):
+                unit = "CNY"
+            currencies.add(unit)
+            if unit != "CNY":
+                row["pending"] = "币种缺失或非人民币，未折算"
+                pending.append(row)
+                continue
         if kind == "refund" and amount <= 0:
             row["pending"] = "退款为负数或 0，方向不明（可能已按负数记账）"
+            pending.append(row)
+            continue
+        if amount < 0:
+            row["pending"] = "金额为负，请核对方向"
             pending.append(row)
             continue
         if kind == "unknown":
@@ -257,14 +289,13 @@ def compute(path, sheet, mapping, day, *, exclude=(), today=FIXED_TODAY):
             continue
         candidates.append(row)
     # 重复订单号：同一天同一订单出现多次，不进入合计，提示人工核对。
-    counts_by_order = {}
-    for row in candidates:
-        if row["order"]:
-            counts_by_order.setdefault(row["order"], []).append(row)
+    mixed_currency = len(currencies) > 1
     included, excluded_rows = [], []
     for row in candidates:
-        group = counts_by_order.get(row["order"]) or []
-        if len(group) > 1:
+        if mixed_currency:
+            row["pending"] = "多种币种，暂不合计"
+            pending.append(row)
+        elif seen_orders[row["order"]] > 1:
             row["pending"] = "订单号重复，未计入合计"
             pending.append(row)
         elif row["category"] in exclude:
@@ -280,17 +311,26 @@ def compute(path, sheet, mapping, day, *, exclude=(), today=FIXED_TODAY):
     excluded_totals = {"paid": Decimal("0"), "refund": Decimal("0"), "delivery": Decimal("0"), "unpaid": Decimal("0")}
     for row in excluded_rows:
         excluded_totals[row["category"]] += _money(row["amount"])
-    mixed_currency = len(currencies) > 1
-    net = totals["paid"] + totals["delivery"] - totals["refund"]
+    net = None if mixed_currency else totals["paid"] + totals["delivery"] - totals["refund"]
     complete = not pending and not mixed_currency
-    sentence = f"今天净收 {_fmt(net)} 元，已扣退款 {_fmt(totals['refund'])} 元，含配送费 {_fmt(totals['delivery'])} 元。"
-    if totals["unpaid"]:
-        sentence += f"还有 {_fmt(totals['unpaid'])} 元未付。"
-    if not complete:
-        if mixed_currency:
-            sentence = "检测到多种币种，金额未合计，请先统一币种后再统计。"
-        else:
-            sentence = f"今天已核对部分净收 {_fmt(net)} 元，另有 {len(pending)} 行待核，未计入合计。"
+    if mixed_currency:
+        sentence = "检测到多种币种，金额未合计，请先统一币种后再统计。"
+    elif pending:
+        sentence = f"今天已核对部分净收 {_fmt(net)} 元，另有 {len(pending)} 行待核，未计入合计。"
+    else:
+        parts = [f"今天净收 {_fmt(net)} 元"]
+        if "refund" not in exclude:
+            parts.append(f"已扣退款 {_fmt(totals['refund'])} 元")
+        if "delivery" not in exclude:
+            parts.append(f"含配送费 {_fmt(totals['delivery'])} 元")
+        sentence = "，".join(parts) + "。"
+        if totals["unpaid"]:
+            sentence += f"还有 {_fmt(totals['unpaid'])} 元未付。"
+    if exclude and not mixed_currency:
+        labels = {"delivery": "配送费", "refund": "退款", "unpaid": "未付"}
+        sentence += "已排除" + "、".join(labels.get(k, k) for k in sorted(exclude)) + "。"
+    if day != today:
+        sentence = sentence.replace("今天", day.isoformat() + " ")
     return {
         "type": "order_receipt", "sheet": sheet, "day": day.isoformat(),
         "net": net, "paid": totals["paid"], "refund": totals["refund"],
@@ -298,14 +338,10 @@ def compute(path, sheet, mapping, day, *, exclude=(), today=FIXED_TODAY):
         "counts": counts, "included": included, "excluded": excluded_rows, "pending": pending,
         "skipped": skipped, "excluded_totals": excluded_totals,
         "complete": complete, "mixed_currency": mixed_currency, "exclude": sorted(exclude),
-        "summary": sentence, "verified": True, "note": "这是收款统计，不是利润。",
+        "summary": sentence, "verified": complete, "note": "这是收款统计，不是利润。",
     }
 
 
 def describe(result):
     """结果卡摘要：保留本地已算好的句子，不把待核说成完整结论。"""
-    text = result["summary"]
-    if result["exclude"] and not result["mixed_currency"]:
-        labels = {"delivery": "配送费", "refund": "退款", "unpaid": "未付"}
-        text += "已排除" + "、".join(labels.get(k, k) for k in result["exclude"]) + "。"
-    return text
+    return result["summary"]

@@ -297,7 +297,7 @@ def build(app):
         read_history()
         app.agent_chat.yview(*args)
 
-    for event in ("<MouseWheel>", "<Button-1>", "<Prior>", "<Home>"):
+    for event in ("<MouseWheel>", "<Button-1>", "<Prior>", "<Home>", "<Destroy>"):
         app.agent_chat.bind(event, read_history, add="+")
     scroll = ttk.Scrollbar(chat, orient="vertical", command=scroll_chat)
     scroll.grid(row=0, column=1, sticky="ns")
@@ -455,9 +455,10 @@ def build(app):
                          font=theme.font(10), cursor="hand2")
 
     def attachment_options():
+        from . import order_flow, reconcile_ui
         actions = [("添加账表或模板…", lambda: ledger_chat.browse(app)),
                    ("分析单个文件…", select_file),
-                   ("两表对账…", lambda: __import__("tb_autofill.reconcile_ui", fromlist=["open_dialog"]).open_dialog(app)),
+                   ("两表对账…", lambda: reconcile_ui.open_dialog(app)),
                    ("算一下今天的订单", lambda: order_flow.start_from_button(app)),
                    ("取消本轮授权" if getattr(app, "office_root", None) else "选择办公目录…", select_office),
                    ("读取桌面余额表", lambda: ledger_chat.discover(app, "读取桌面余额表")),
@@ -2000,6 +2001,28 @@ def _generate_letters(app, kinds, snapshot=None, *, data=None, review_items=(), 
     app._async("正在复核明细与余额…", work, done, on_error=lambda exc: ledger_chat._error(app, exc))
 
 
+def _record_model_usage(app, client, *, ok=True, started=None, reply=None):
+    """V2-N：记录一次模型协助的调用次数与真实 usage；没有返回就记「未知」，字符数单列。"""
+    from . import routing
+    store = getattr(app, "store", None)
+    if not getattr(store, "path", None):
+        return None
+    requests = getattr(client, "request_usage", None)
+    if not requests:
+        return None
+    elapsed = int((time.monotonic() - started) * 1000) if started is not None else 0
+    usage = None
+    if all(requests):
+        usage = {key: sum(row[key] for row in requests) for key in routing.USAGE_KEYS}
+    try:
+        return routing.record(store, "model", task=getattr(app, "routing_task", "chat"),
+                              entry=getattr(app, "routing_entry", "new"), ok=ok, error=not ok,
+                              operations=1, calls=len(requests), elapsed_ms=elapsed,
+                              chars=len(reply) if isinstance(reply, str) else 0, usage=usage)
+    except OSError:
+        return None
+
+
 def _general_chat(app, text):
     try:
         client = ai.DeepSeekClient.from_store(app.store)
@@ -2053,10 +2076,13 @@ def _general_chat(app, text):
     app.agent_stop_btn.pack(side="right")
     app.agent_stop_btn.configure(state="normal")
 
+    started = time.monotonic()
     if not ordinary:
         def finish_tools(value):
             app.general_cancel = None
             app.agent_stop_btn.pack_forget()
+            _record_model_usage(app, client, started=started, reply=value,
+                                ok=not isinstance(value, Exception) and not cancelled.is_set())
             if cancelled.is_set():
                 return _append_message(app, "agent", "已停止接收回复。")
             if isinstance(value, Exception):
@@ -2115,6 +2141,8 @@ def _general_chat(app, text):
         session["closed"] = True
         if stale:
             return
+        _record_model_usage(app, client, started=started, reply=value,
+                                ok=not isinstance(value, Exception) and not cancelled.is_set())
         app.general_stream = None
         app.general_cancel = None
         app.agent_stop_btn.pack_forget()
@@ -2731,6 +2759,17 @@ def _continue_task(app, record):
     from . import order_flow, tasks, workspace_tools
     if app.busy or app.agent_running:
         return
+    if getattr(app, "loaded_subject", None) or record.get("scope") != "general":
+        return
+    if record.get("kind") == "reconcile":
+        from . import reconcile_ui
+        dialog = getattr(app, "resume_reconcile", None)
+        if dialog is None or not dialog.winfo_exists():
+            dialog = app.resume_reconcile = reconcile_ui.open_dialog(app)
+            dialog.resume_digests = record.get("input_fingerprint") or {}
+            dialog.status.configure(text="请重新选择左右文件和列，核对后再导出。")
+        dialog.lift()
+        return
     if record.get("kind") == "order_receipt":
         if getattr(app, "_continue_running", False):
             return
@@ -2747,15 +2786,16 @@ def _continue_task(app, record):
             _refresh_send_preview(app, app.loaded_subject)
             order_flow.after_select(app)
             verdict = tasks.check(record, path)
-            if verdict != "same":
+            if verdict == "same":
+                app.pending_task["item_id"] = record["item_id"]
+            else:
                 _append_message(app, "warning", tasks.mismatch_message(verdict))
                 # 仍按新表重算，但不套用旧结论。
             day_text = record.get("day_text") or "今天"
             _append_message(app, "me", f"接着办：{day_text}的订单")
             result = order_flow.handle_message(app, day_text, day=order_flow.parse_day(record.get("day")))
             if result:
-                updated = tasks.save(app.store, record | {"summary": result["summary"], "state": "done"})
-                app.pending_task = updated
+                updated = app.pending_task
                 try:
                     if app.pending_task_box.winfo_exists():
                         app.pending_task_summary.configure(text=updated["summary"])
@@ -2883,6 +2923,10 @@ def _clear(app):
         app.permission_picker.set_label(permissions.mode_label("标准"))
         app.assistant_permissions.select("标准")
     app.general_history = []
+    app.order_path = app.order_info = app.order_result = app.order_scope = None
+    app.order_card = app.order_day = None
+    app.order_cards = []
+    app.order_day_exclude = {}
     _recent(app)
     app.agent_chat_turns = []
     app.agent_chat.configure(state="normal")

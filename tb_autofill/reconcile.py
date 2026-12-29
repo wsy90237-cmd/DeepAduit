@@ -98,9 +98,9 @@ def _key_text(raw):
 
 
 def _parse_amount(raw):
-    """金额转 Decimal；空值按 0，无法确认返回 None。"""
+    """金额转 Decimal；空值与无法确认的值均待核，不能替代显式零。"""
     if raw is None:
-        return Decimal(0)
+        return None
     if isinstance(raw, bool):
         return None
     if isinstance(raw, Decimal):
@@ -112,7 +112,7 @@ def _parse_amount(raw):
     if isinstance(raw, str):
         text = raw.strip()
         if not text:
-            return Decimal(0)
+            return None
         if not _AMOUNT_RE.fullmatch(text):
             return None
         return Decimal(text.replace(",", ""))
@@ -186,11 +186,21 @@ def reconcile(left_rows, right_rows, left_key, left_amount, right_key, right_amo
     right_valid, right_total, right_excluded = _prepare(
         right_rows, right_key, right_amount, "right", categories)
 
+    # 键存在但金额待核时，对侧不能误报为“无此键”，也不能只配对其中一行。
+    blocked = {row["key"] for row in categories["invalid"] + categories["formula"] if row["key"]}
     keys = list(left_valid)
     keys.extend(key for key in right_valid if key not in left_valid)
     for key in keys:
         left_group = left_valid.get(key, [])
         right_group = right_valid.get(key, [])
+        if key in blocked:
+            for side, group in (("left", left_group), ("right", right_group)):
+                for item in group:
+                    categories["invalid"].append({
+                        **item, "side": side, "key": key, "amount_raw": item["amount"],
+                        "reason": "同键存在待核行，未配对。此行金额已计入本侧合计。",
+                    })
+            continue
         if len(left_group) > 1 or len(right_group) > 1:
             parts = []
             if len(left_group) > 1:
@@ -313,7 +323,7 @@ def _detail_rows(result):
             add("formula", entry["key"], "", entry["row"], "", "", "",
                 "", _values_text(entry["values"]), note)
     for entry in categories["invalid"]:
-        note = "金额无法确认：" + _text(entry["amount_raw"])
+        note = entry["reason"] if entry["amount"] is not None else "金额无法确认：" + _text(entry["amount_raw"])
         if entry["side"] == "left":
             add("invalid", entry["key"], entry["row"], "", "", "", "",
                 _values_text(entry["values"]), "", note)

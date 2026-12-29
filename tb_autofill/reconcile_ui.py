@@ -149,6 +149,7 @@ class ReconcileDialog(tk.Toplevel):
         except (OSError, ValueError) as exc:
             self.status.configure(text=str(exc), fg=theme.BAD)
             return None
+        expected = getattr(self, "resume_digests", {}).get(side)
         state = self.state[side]
         state.update(path=path, digest=digest, info=info, key="", amount="")
         state["path_var"].set(path.name)
@@ -167,6 +168,8 @@ class ReconcileDialog(tk.Toplevel):
                 f"{item['sheet']}.{item['name']}" for item in info["duplicate_columns"]))
         state["sheet_info"].configure(text="；".join(notes) or f"共 {info['sheet_count']} 张工作表")
         self.status.configure(text=f"已读取{('左表' if side == 'left' else '右表')}：{path.name}", fg=theme.MUTED)
+        if expected and expected != digest:
+            self.status.configure(text="文件与上次不同，旧结果已失效。请重新选列并核对。", fg=theme.BAD)
         return info
 
     def _current_sheet(self, side):
@@ -198,7 +201,16 @@ class ReconcileDialog(tk.Toplevel):
             rows.append(f"第{index}行：{text}")
         return "\n".join(rows)
 
+    def _invalidate(self):
+        self.result = self.exported = None
+        self.entries = []
+        self.tree.delete(*self.tree.get_children())
+        self.detail.configure(text="请重新核对后查看来源。")
+        self.summary.configure(text="尚未对账")
+        self.export_btn.set_enabled(False)
+
     def _header_changed(self, side):
+        self._invalidate()
         state = self.state[side]
         sheet = self._current_sheet(side)
         if sheet is None:
@@ -226,6 +238,7 @@ class ReconcileDialog(tk.Toplevel):
         state["key"] = state["amount"] = ""
 
     def set_columns(self, side, key, amount):
+        self._invalidate()
         state = self.state[side]
         state["key"], state["amount"] = str(key or "").strip(), str(amount or "").strip()
         if state["key_box"].get() != state["key"]:
@@ -264,6 +277,8 @@ class ReconcileDialog(tk.Toplevel):
                 sheets.validate_columns(columns, [state["key"], state["amount"]])
                 rows = reconcile.read_table(state["path"], state["sheet"], state["header_row"])
                 picks[side] = (state, rows)
+            for side, _ in SIDES:
+                self._check_source(side)
             left_state, left_rows = picks["left"]
             right_state, right_rows = picks["right"]
             result = reconcile.reconcile(left_rows, right_rows, left_state["key"], left_state["amount"],
@@ -285,6 +300,20 @@ class ReconcileDialog(tk.Toplevel):
                                                          f"{result['right_total']}　差额 {result['difference']}")
         self.status.configure(text="对账完成（仅分类列示差异，不判断为错账）。", fg=theme.MUTED)
         self._fill_tree()
+        store = getattr(self.app, "store", None)
+        if getattr(store, "path", None) and not getattr(self.app, "loaded_subject", None):
+            from . import tasks
+            pending = sum(counts[key] for key in reconcile.CATEGORY_ORDER if key != "matched")
+            try:
+                tasks.save(store, {
+                    "kind": "reconcile", "scope": "general", "goal": "核对两张表",
+                    "input_fingerprint": {k: self.state[k]["digest"] for k, _ in SIDES},
+                    "rule_version": "reconcile/1", "summary": "上次对账：" + " · ".join(parts),
+                    "state": "needs_check" if pending else "done",
+                    "next_step": "重新选择两张表和核对列",
+                })
+            except OSError:
+                self.status.configure(text="对账已完成，但未能保存进度。", fg=theme.BAD)
         return result
 
     @staticmethod

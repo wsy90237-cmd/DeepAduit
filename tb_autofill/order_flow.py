@@ -70,6 +70,9 @@ def after_select(app):
         info = order_stats.detect(path)
     except Exception:
         return None
+    if not getattr(app, "order_scope", None):
+        app.order_day_exclude = {}
+    app.order_day = None
     app.order_info = info
     app.order_choice = None
     app.order_path = Path(path)
@@ -102,7 +105,7 @@ def _record_started(app, path, info):
     if not getattr(store, "path", None):
         return None
     try:
-        record = tasks.start(store, goal="算一下今天的订单", path=path, day=order_stats.FIXED_TODAY.isoformat(),
+        record = tasks.start(store, goal="算一下今天的订单", path=path, day=order_stats.local_today().isoformat(),
                              day_text="今天", scope=tasks.scope_for(app, path))
     except OSError:
         return None
@@ -150,6 +153,29 @@ def _say(app, role, text):
     agent_ui._append_message(app, role, text)
 
 
+def _route(app, route, *, ok=True, operations=0, elapsed_ms=0, chars=0, error=False, pending=0):
+    """V2-N：记一步路由（本地计算/已确认规则/需要澄清/模型协助）。无 store 时只回传不落盘。"""
+    from . import routing
+    store = getattr(app, "store", None)
+    step = {"task": "order", "route": route, "entry": getattr(app, "routing_entry", "new"),
+            "ok": ok, "error": error, "pending": pending, "operations": operations, "calls": 0,
+            "elapsed_ms": elapsed_ms, "chars": chars, "usage": None}
+    if getattr(store, "path", None):
+        try:
+            step = routing.record(store, route, task="order", entry=step["entry"], ok=ok,
+                                  error=error, pending=pending, operations=operations,
+                                  calls=0, elapsed_ms=elapsed_ms, chars=chars, usage=None)
+        except OSError:
+            pass
+    log = getattr(app, "routing_steps", None)
+    if log is None:
+        log = []
+        app.routing_steps = log
+    log.append(step)
+    del log[:-500]
+    return step
+
+
 def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None, instruction=None):
     """执行一次收款统计：本地计算 → 结果卡 → 待核与对应行。返回结果或 None。"""
     path = getattr(app, "order_path", None) or getattr(app, "office_attachment", None)
@@ -167,9 +193,14 @@ def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None, instr
     mapping = {k: v for k, v in mapping.items() if v}
     if day is None:
         day, _ = order_stats.business_day(text)
+    import time
+    started = time.monotonic()
+    explicit = exclude is not None
+    used_rule = False
     if exclude is None:
         from . import business_rules
         parsed = business_rules.parse(text)
+        used_rule = bool(parsed)
         if parsed:
             # 文本里带了口令（且调用方没显式传排除集）时，按口令算这一次；「以后」要确认后才落盘。
             parsed, note = _apply_rules(app, text, getattr(app, "order_scope", None), day)
@@ -193,7 +224,7 @@ def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None, instr
         _say(app, "warning", "文件与上次不同，旧结论已作废，以下按当前文件重新核对。")
         app.order_stale = False
     added = set(exclude) - before_exclude
-    if (before is not None and before != result["net"] and set(exclude)
+    if (before is not None and result["complete"] and previous["complete"] and before != result["net"] and set(exclude)
             and result["day"] == getattr(app, "order_last_day", result["day"])):
         from . import business_rules
         parts = []
@@ -212,6 +243,10 @@ def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None, instr
     rows_text = _rows_text(result)
     card = _show_card(app, result, rows_text=rows_text)
     _remember(app, text, path, result, day)
+    if not explicit:
+        _route(app, "rule" if used_rule or exclude else "local", ok=True if result["complete"] else None, operations=1,
+               elapsed_ms=int((time.monotonic() - started) * 1000), chars=len(result["summary"]),
+               pending=len(result["pending"]))
     return result
 
 
@@ -224,9 +259,9 @@ def _remember(app, text, path, result, day):
     record = dict(getattr(app, "pending_task", None) or {})
     try:
         if not record.get("input_fingerprint"):
-            record = tasks.start(store, goal=text, path=path, day=day.isoformat(), day_text=text,
+            record = tasks.start(store, goal="订单收款统计", path=path, day=day.isoformat(), day_text=day.isoformat(),
                                  scope=tasks.scope_for(app, path))
-        record.update(summary=result["summary"], day=day.isoformat(), day_text=text,
+        record.update(summary=result["summary"], day=day.isoformat(), day_text=day.isoformat(),
                       pending=result["pending"], state="done" if result["complete"] else "needs_check",
                       next_step="查看待核行" if result["pending"] else "可以继续问哪项最高或换个日期")
         app.pending_task = tasks.save(store, record)
@@ -271,7 +306,7 @@ class ReceiptCard(theme.RoundCard):
             cell.grid(row=0, column=col, sticky="nw")
             tk.Label(cell, text=caption, bg=surface, fg=theme.MUTED,
                      font=(theme.FAMILY["body"], 8)).pack(anchor="w")
-            tk.Label(cell, text=_fmt(value), bg=surface, fg=theme.INK,
+            tk.Label(cell, text="—" if result["mixed_currency"] else _fmt(value), bg=surface, fg=theme.INK,
                      font=theme.font(15, weight="bold", family="display")).pack(anchor="w")
         text = tk.Label(body, text=self.summary, bg=surface, fg=theme.INK, justify="left", anchor="w",
                         wraplength=theme.px(self, 360), font=theme.font(10))
@@ -330,7 +365,7 @@ def _base_day(app, text, day):
         return day
     from . import order_stats
     found, word = order_stats.business_day(text)
-    if word != "今天":
+    if word != "今天" or "今天" in text:
         return found
     previous = getattr(app, "order_day", None)
     return previous or found
@@ -345,7 +380,7 @@ def _exclude_with(app, text, day, instruction):
     if instruction is None:
         day_exclude = getattr(app, "order_day_exclude", None) or {}
         instruction = day_exclude.get(day)
-        if instruction and scope and instruction.get("scope") and instruction["scope"] != scope:
+        if instruction and instruction.get("scope") != scope:
             instruction = None  # 换店后，别家店的当天口径不沿用
     if not store_path:
         if instruction and instruction["value"] is False:
@@ -419,18 +454,25 @@ def _apply_rules(app, text, scope, day):
 def handle_message(app, text, *, mapping=None, sheet_name=None, day=None):
     """口语入口：能自动映射就直接算；有歧义先给样例点选，选完再算；缺列就说明并保留原聊天。"""
     from . import order_stats
-    path = getattr(app, "office_attachment", None) or getattr(app, "order_path", None)
+    path = getattr(app, "office_attachment", None)
     info = getattr(app, "order_info", None) if getattr(app, "order_path", None) == path else None
+    if not path:
+        return None
     if info is None or getattr(app, "order_path", None) != path:
         info = after_select(app)
     if not info:
         return None
     sheet = _mapping(info, sheet_name)
     day = _base_day(app, text, day)
-    if mapping is None and _need_choice(sheet):
+    if not sheet or sheet["hidden"] or sheet["duplicates"] or (not sheet_name and len(info["sheets"]) != 1):
+        _say(app, "agent", "请选用只有一张可见订单表、列名不重复的文件。")
+        _route(app, "clarify", ok=None, operations=1)
+        return None
+    if mapping is None and _need_choice(sheet) and set(order_stats.ROLES) <= (sheet["mapping"].keys() | sheet["candidates"].keys()):
         def chosen(values):
             _run(app, text, mapping=values, sheet_name=sheet["name"], day=day)
         app.order_pick = choose_dialog(app, info, chosen)
+        _route(app, "clarify", ok=None, operations=1, chars=0)
         return None
     if mapping is None:
         missing = [label for role, label in (("date", "日期"), ("order", "订单号"), ("kind", "类型"),
@@ -439,6 +481,7 @@ def handle_message(app, text, *, mapping=None, sheet_name=None, day=None):
         if missing:
             _say(app, "agent", "这张表还缺：" + "、".join(missing) + "列，暂时算不了。"
                  "请确认表头或换一张表。")
+            _route(app, "clarify", ok=None, operations=1, chars=0)
             return None
     # 本次计算统一走「当前口令优先、否则长期规则」的解析，避免临时指令在保存后丢失。
     return _run(app, text, mapping=mapping, sheet_name=sheet["name"], day=day, exclude=None,
@@ -467,7 +510,7 @@ def show_rules(app):
     from tkinter import messagebox
     store = getattr(app, "store", None)
     path = business_rules.path_for(store) if getattr(store, "path", None) else None
-    items = business_rules.rules(path) if path else []
+    items = [r for r in business_rules.rules(path) if r["scope"] == getattr(app, "order_scope", None)] if path else []
     lines = [business_rules.describe(item) for item in items]
     messagebox.showinfo("已保存的规则", "\n".join(lines) if lines else "还没有保存的长期规则。",
                         parent=app)
@@ -481,9 +524,14 @@ def forget(app):
     path = business_rules.path_for(store) if getattr(store, "path", None) else None
     if not path:
         return False
-    if not messagebox.askyesno("忘记规则", "忘记已保存的长期规则？只影响以后，不改原表和已导出文件。", parent=app):
+    if not messagebox.askyesno("忘记规则", "忘记本店已保存的长期规则？只影响以后，不改原表和已导出文件。", parent=app):
         return False
-    business_rules.clear(path)
+    scope = getattr(app, "order_scope", None)
+    if not scope:
+        return False
+    for item in business_rules.rules(path):
+        if item["scope"] == scope:
+            business_rules.forget(path, item["id"])
     return True
 
 
@@ -521,12 +569,21 @@ def _show_card(app, result, *, rows_text=""):
     from . import agent_ui
     chat = app.agent_chat
     app.order_cards = [c for c in getattr(app, "order_cards", []) if _alive(c)]
+    card_scope = getattr(app, "order_scope", None)
+    def current_action(action):
+        if ((action is not undo or getattr(app, "order_result", None) is result)
+                and getattr(app, "order_scope", None) == card_scope
+                and getattr(app, "office_attachment", None) == getattr(app, "order_path", None)
+                and getattr(app, "loaded_subject", None) is None):
+            return action(app)
+        _say(app, "sys", "这张卡片已失效，请重新选择文件后用最新结果操作。")
+
     card = ReceiptCard(
         chat, result,
         on_rows=lambda: agent_ui._append_message(app, "sys", rows_text or "没有可展示的对应行。"),
-        on_undo=lambda: undo(app),
-        on_rules=lambda: show_rules(app),
-        on_forget=lambda: forget(app),
+        on_undo=lambda: current_action(undo),
+        on_rules=lambda: current_action(show_rules),
+        on_forget=lambda: current_action(forget),
         on_use=lambda s: (app.agent_input.delete("1.0", "end"), app.agent_input.insert("1.0", s),
                           agent_ui._sync_send_state(app)))
     if chat is None:
@@ -559,6 +616,8 @@ def choose_dialog(app, info, on_done, *, title="确认列映射"):
     body = tk.Frame(win, bg=theme.PAPER)
     body.pack(fill="both", expand=True, padx=18, pady=14)
     labels = {"date": "日期列", "order": "订单号列", "kind": "类型列", "amount": "金额列", "status": "状态列"}
+    if "currency" in sheet["candidates"]:
+        labels["currency"] = "币种列"
     preview = sheet.get("preview") or []
     header = preview[0] if preview else []
     for role, caption in labels.items():

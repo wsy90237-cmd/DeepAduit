@@ -17,4 +17,5 @@ PRODUCT_MODULES = (
     "bank_evidence", "bank_evidence_ui", "bank_listing", "evidence_draft", "evidence_ownership", "evidence_project",
     "evidence_ui", "pdf_text",
     "sheets", "reconcile", "reconcile_ui", "result_card",
+    "order_stats", "order_flow", "feedback", "business_rules", "routing", "tasks",
 )

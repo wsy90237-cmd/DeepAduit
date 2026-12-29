@@ -37,6 +37,13 @@ def base_rows():
 
 
 class TaskRecordTests(unittest.TestCase):
+    def test_pending_does_not_persist_source_cells(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp:
+            store = SimpleNamespace(path=Path(temp) / "settings")
+            tasks.save(store, {"pending": [{"row": 5, "reason": "日期", "values": {"电话": "secret"}}]})
+            self.assertEqual(tasks.latest(store)["pending"], [{"row": 5, "reason": "日期"}])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

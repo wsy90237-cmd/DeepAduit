@@ -137,6 +137,9 @@ class FakeOfficeClient:
 
 class ResultCardIntegrationTests(unittest.TestCase):
     def setUp(self):
+        # 让前一窗口的 Tcl 对象在主线程释放，避免后台读表线程触发析构。
+        import gc
+        gc.collect()
         try:
             app = tk.Tk()
         except tk.TclError as exc:

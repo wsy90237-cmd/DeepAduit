@@ -45,6 +45,9 @@ def chat_text(app):
 
 class OrderUiTests(unittest.TestCase):
     def setUp(self):
+        from unittest.mock import patch
+        from datetime import date
+        self.enterContext(patch("tb_autofill.order_stats.local_today", return_value=date(2026, 12, 30)))
         try:
             app = tk.Tk()
         except tk.TclError as exc:
@@ -99,6 +102,26 @@ class OrderUiTests(unittest.TestCase):
         self.assertIn("148 → 140", chat_text(self.app))
         self.assertIn("少算配送费 8", chat_text(self.app))
         self.assertIn("已排除配送费", self.app.order_card.summary)
+        self.assertNotIn("含配送费 0", self.app.order_card.summary)
+        self.assertEqual(self.app.pending_task["summary"], self.app.order_card.summary)
+
+    def test_local_followups_and_stale_card_do_not_trigger_model_or_reopen_file(self):
+        from tb_autofill import routing
+        self.pick()
+        with patch.object(agent_ui.ai.DeepSeekClient, "from_store", side_effect=AssertionError) as model:
+            self.say("昨天卖了多少")
+            self.assertEqual(self.app.order_result["net"], 200)
+            self.say("今天卖了多少")
+            self.assertEqual(self.app.order_result["net"], 148)
+            self.say("今天先别算配送费")
+            self.assertEqual(self.app.order_result["net"], 140)
+            self.app.office_attachment = None
+            with patch.object(order_stats, "compute") as compute:
+                self.app.order_card.undo_button.invoke()
+                compute.assert_not_called()
+            model.assert_not_called()
+        self.assertEqual(routing.model_calls(self.store), 0)
+        self.assertEqual([s["route"] for s in routing.steps(self.store)], ["local", "local", "rule"])
 
     def test_view_rows_and_copy(self):
         self.pick()

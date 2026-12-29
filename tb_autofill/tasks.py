@@ -60,6 +60,9 @@ def save(store, record):
     allowed = ("item_id", "scope", "goal", "day", "day_text", "input_fingerprint", "rule_version",
                "summary", "pending", "next_step", "state", "kind", "updated")
     clean = {k: record.get(k) for k in allowed if k in record}
+    if "pending" in clean:
+        clean["pending"] = [{k: row[k] for k in ("row", "pending", "reason") if k in row}
+                            for row in clean["pending"] if isinstance(row, dict)]
     clean.setdefault("item_id", uuid4().hex)
     clean.setdefault("rule_version", RULE_VERSION)
     clean["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")

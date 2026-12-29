@@ -39,6 +39,9 @@ def base_rows():
 
 class TaskUiTests(unittest.TestCase):
     def setUp(self):
+        from unittest.mock import patch
+        from datetime import date
+        self.enterContext(patch("tb_autofill.order_stats.local_today", return_value=date(2026, 12, 30)))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
@@ -122,6 +125,8 @@ class TaskUiTests(unittest.TestCase):
         self.assertIn("指纹已变化", text)
         self.assertIn("旧结论不再适用", text)
         self.assertEqual(app2.order_result["net"], 140)
+        from tb_autofill import tasks
+        self.assertEqual(tasks.check(tasks.latest(app2.store), changed), "same")
 
     def test_double_click_continues_once(self):
         app = self.open_app()

@@ -62,6 +62,27 @@ class ReconcileUiTests(unittest.TestCase):
         dlg.set_columns("left", "键", "金额")
         dlg.set_columns("right", "键", "金额")
 
+    def test_changed_selection_invalidates_export_and_resume_requires_reselection(self):
+        from types import SimpleNamespace
+        from tb_autofill import agent_ui, tasks
+        self.root.store = SimpleNamespace(path=self.dir / "settings")
+        self.root.busy = self.root.agent_running = False
+        self.prepare()
+        self.dialog.run_reconcile()
+        record = tasks.latest(self.root.store)
+        self.assertEqual(record["state"], "needs_check")
+        self.assertNotIn(self.left.name, str(record))
+        self.dialog.load("left", self.right)
+        self.assertIsNone(self.dialog.export_to(self.dir))
+        agent_ui._continue_task(self.root, record)
+        fresh = self.root.resume_reconcile
+        self.assertIsNone(fresh.state["left"]["path"])
+        self.assertIsNone(fresh.result)
+        fresh.load("left", self.right)
+        self.assertIn("旧结果已失效", fresh.status.cget("text"))
+        agent_ui._continue_task(self.root, record)
+        self.assertIs(self.root.resume_reconcile, fresh)
+
     def test_reconcile_categories_trace_and_export(self):
         dlg = self.dialog
         self.prepare()

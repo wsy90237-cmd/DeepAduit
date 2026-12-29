@@ -37,6 +37,9 @@ def base_rows():
 
 class OrderStatsTests(unittest.TestCase):
     def setUp(self):
+        from unittest.mock import patch
+        from datetime import date
+        self.enterContext(patch("tb_autofill.order_stats.local_today", return_value=date(2026, 12, 30)))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -48,6 +51,24 @@ class OrderStatsTests(unittest.TestCase):
         info = order_stats.detect(path)
         found = next(s for s in info["sheets"] if s["name"] == sheet)
         return found["mapping"], found
+
+    def test_pending_and_unpaid_do_not_inflate_receipts(self):
+        day = date(2031, 1, 1)
+        path = self.table([(day, "A", "配送费", 9, "未付"),
+                           (day, "B", "商品", 40, "未完成"),
+                           (day, "C", "退款", 8, "退款中"),
+                           (day, None, "商品", 15, "已付"),
+                           (None, "D", "商品", 5, "已付"),
+                           (day, "E", "商品", 12, "已付"),
+                           (day, "E", "商品", "=12", "已付")])
+        result = order_stats.compute(path, "订单", self.mapping(path)[0], day)
+        self.assertEqual(result["net"], 0)
+        self.assertEqual(result["unpaid"], 9)
+        self.assertEqual(len(result["pending"]), 6)
+        self.assertIn("2031-01-01", result["summary"])
+
+    def test_amount_aliases_must_not_hide_ambiguity(self):
+        self.assertIsNone(order_stats._find_column(["金额", "实际金额"], "amount")[0])
 
     def test_detect_maps_five_roles_uniquely(self):
         path = self.table(base_rows())
@@ -141,9 +162,10 @@ class OrderStatsTests(unittest.TestCase):
         book.save(mixed)
         info = order_stats.detect(mixed)
         mapping = info["sheets"][0]["mapping"]
-        mapping["currency"] = "币种"
+        self.assertEqual(mapping.get("currency"), "币种")
         result = order_stats.compute(mixed, "订单", mapping, date(2026, 12, 30))
         self.assertTrue(result["mixed_currency"])
+        self.assertIsNone(result["net"])
         self.assertFalse(result["complete"])
         self.assertIn("多种币种", result["summary"])
 

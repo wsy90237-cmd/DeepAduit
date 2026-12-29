@@ -57,6 +57,9 @@ class RuleParseTests(unittest.TestCase):
 
 class RuleFlowTests(unittest.TestCase):
     def setUp(self):
+        from unittest.mock import patch
+        from datetime import date
+        self.enterContext(patch("tb_autofill.order_stats.local_today", return_value=date(2026, 12, 30)))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
@@ -183,8 +186,10 @@ class RuleFlowTests(unittest.TestCase):
             self.assertFalse(order_flow.forget(SimpleNamespace(store=self.store)))
         self.assertEqual(len(business_rules.rules(self.rules)), 2)
         with patch("tkinter.messagebox.askyesno", return_value=True):
-            self.assertTrue(order_flow.forget(SimpleNamespace(store=self.store)))
-        self.assertEqual(business_rules.rules(self.rules), [])
+            business_rules.add(self.rules, field="delivery", scope="shop:另一店", value=False)
+            self.assertFalse(order_flow.forget(SimpleNamespace(store=self.store)))
+            self.assertTrue(order_flow.forget(SimpleNamespace(store=self.store, order_scope="shop:朝阳店")))
+        self.assertEqual([r["scope"] for r in business_rules.rules(self.rules)], ["shop:另一店"])
         business_rules.add(self.rules, field="delivery", scope="shop:朝阳店", value=False)
         business_rules.clear(self.rules)
         self.assertEqual(business_rules.rules(self.rules), [])
@@ -226,6 +231,9 @@ class RuleUiTests(unittest.TestCase):
     """真实 Tk：结果卡上的撤销/查看/忘记按钮、说明文字与重启后的长期规则。"""
 
     def setUp(self):
+        from unittest.mock import patch
+        from datetime import date
+        self.enterContext(patch("tb_autofill.order_stats.local_today", return_value=date(2026, 12, 30)))
         import tkinter as tk
         from tb_autofill import agent_ui
         self.tmp = tempfile.TemporaryDirectory()
@@ -320,6 +328,9 @@ class RuleUiTests(unittest.TestCase):
 
 class DayScopeFollowUpTests(unittest.TestCase):
     def setUp(self):
+        from unittest.mock import patch
+        from datetime import date
+        self.enterContext(patch("tb_autofill.order_stats.local_today", return_value=date(2026, 12, 30)))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
