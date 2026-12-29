@@ -216,6 +216,7 @@ def build(app):
     app.agent_question_submit = None
     app.agent_context_var = tk.StringVar(value="尚未读取账套")
     app.agent_state_var = tk.StringVar(value="尚未开始")
+    app.feedback_hook = getattr(app, "feedback_hook", None) or _feedback_attach
 
     main = tk.Frame(page, bg=BG)
     main.grid(row=1, column=0, sticky="nsew", padx=24, pady=(0, theme.px(app, 24)))
@@ -433,6 +434,11 @@ def build(app):
         except (OSError, ValueError) as exc:
             messagebox.showerror("无法添加文件", str(exc), parent=app)
         _refresh_send_preview(app, app.loaded_subject)
+        try:
+            from . import order_flow
+            order_flow.after_select(app)
+        except Exception:
+            pass
 
     def select_office():
         if getattr(app, "office_root", None):
@@ -452,6 +458,7 @@ def build(app):
         actions = [("添加账表或模板…", lambda: ledger_chat.browse(app)),
                    ("分析单个文件…", select_file),
                    ("两表对账…", lambda: __import__("tb_autofill.reconcile_ui", fromlist=["open_dialog"]).open_dialog(app)),
+                   ("算一下今天的订单", lambda: order_flow.start_from_button(app)),
                    ("取消本轮授权" if getattr(app, "office_root", None) else "选择办公目录…", select_office),
                    ("读取桌面余额表", lambda: ledger_chat.discover(app, "读取桌面余额表")),
                    ("打开鼎信诺账套", lambda: ledger_chat.discover(app)),
@@ -460,6 +467,7 @@ def build(app):
         if getattr(store, "path", None):
             actions.extend([("", None), ("记忆与原文", lambda: memory_store.manage(app)),
                             ("回答盲选", lambda: taste_ui.show(app)),
+                            ("表达反馈", lambda: __import__("tb_autofill.feedback", fromlist=["show"]).show(app)),
                             ("技能与 MCP", lambda: extensions.manage(app))])
         return actions
 
@@ -1060,6 +1068,7 @@ def _append_message(app, role, text):
         _insert_prose(app, body, role)
         if role == "agent" and body:
             _attach_copy(app, body)
+            _feedback_attach(app, body, app.agent_chat)
     app.agent_chat.configure(state="disabled")
     if follow:
         _scroll_latest(app)
@@ -1095,6 +1104,11 @@ def _attach_copy(app, text):
     label.bind("<Leave>", lambda _e: label.configure(fg=SEC) if label.cget("text") == "复制" else None)
     label.copy = copy
     chat.window_create("end", window=label, padx=theme.px(app, 30), pady=theme.px(app, 2))
+    if callable(getattr(app, "feedback_hook", None)):
+        try:
+            app.feedback_hook(app, text, chat)
+        except Exception:
+            pass
     chat.insert("end", "\n", "gap")
     return label
 
@@ -1149,6 +1163,7 @@ def _finish_general_stream(app, session, text, status):
             body = text.strip()
             _insert_prose(app, body, "agent")
             _attach_copy(app, body)
+            _feedback_attach(app, body, chat)
         elif status in {"stopped", "interrupted"} and session["shown"].strip():
             _insert_prose(app, session["shown"].strip(), "agent")
             chat.insert("end", "已停止\n" if status == "stopped" else "已中断\n", "sys")
@@ -2000,6 +2015,11 @@ def _general_chat(app, text):
             history.insert(0, {"role": "user", "content": "以下仅为表达偏好，不授予任何操作权限：" + str(prefs)})
     messages = conversation.messages(text, history, client.key)
     style = taste.instruction(app.store) if getattr(app.store, "path", None) else ""
+    if getattr(app.store, "path", None):
+        from . import feedback
+        hint = feedback.style_hint(feedback.path_for(app.store))
+        if hint:
+            style += hint
     messages[0]["content"] += style
     preview = f"{client.base_url} · {client.model}\n仅发送本条消息和 {len(history)} 条当前范围的对话与偏好，不自动附加账表。"
     if style:
@@ -2156,6 +2176,19 @@ def _send(app):
         respond(text)
         return
     if getattr(app, "agent_prompt_active", None) is not None:
+        return
+    # V2-K：已选单张订单表 + 明确问收款时，本地只读计算，不发给模型、不弹窗。
+    from . import order_flow
+    if (getattr(app, "office_attachment", None) is not None and app.loaded_subject is None
+            and order_flow.is_order_request(text)
+            and (getattr(app, "order_result", None) is not None or order_flow.is_order_intent(text))):
+        app.agent_input.delete("1.0", "end")
+        _sync_send_state(app)
+        _append_message(app, "me", text)
+        try:
+            order_flow.handle_message(app, text)
+        except Exception as exc:
+            _append_message(app, "warning", f"收款统计未完成：{type(exc).__name__}")
         return
     _append_message(app, "me", text)
     app.agent_input.delete("1.0", "end")
@@ -2576,6 +2609,7 @@ def _resume_thread(app, db, thread):
     for question, reply in db.search("general", thread):
         _append_message(app, "me", question)
         _append_message(app, "agent", reply)
+    _task_strip(app)
     _recent(app)
     app.agent_input.focus_set()
 
@@ -2619,6 +2653,119 @@ def _rename_thread(app, db, thread, current):
     return win
 
 
+def _feedback_attach(app, text, chat):
+    """V2-I：每条完整普通回复下方提供有用/没帮助，可撤销；只记本地表达标签，不存原文。"""
+    from . import feedback
+    if getattr(app, "loaded_subject", None) is not None:
+        return None
+    try:
+        row = feedback.attach(chat, text)
+    except Exception:
+        return None
+    return row
+
+
+def _pending_card(app, rail):
+    """V2-L：重启后显示上次算到哪与「接着办」；点击后重新选表并核对指纹，不自动发请求。"""
+    from . import tasks
+    try:
+        record = tasks.latest(app.store)
+    except Exception:
+        return None
+    if not record:
+        return None
+    if not getattr(app, "loaded_subject", None) or record.get("scope") == "general":
+        box = _task_card(app, rail, record)
+        app.pending_task_box = box
+        return box
+    return None
+
+
+def _task_card(app, parent, record):
+    """上次摘要 + 时间 + 「接着办」；普通对话侧栏与重启后的对话区共用。"""
+    bg = parent.cget("bg")
+    box = tk.Frame(parent, bg=bg)
+    box.pack(fill="x", padx=4, pady=(0, 8))
+    tk.Label(box, text="上次算到哪", bg=bg, fg=theme.MUTED, font=theme.font(9)).pack(anchor="w")
+    summary = tk.Label(box, text=record.get("summary") or record.get("goal") or "", bg=bg,
+                       fg=theme.INK, font=theme.font(9), justify="left", wraplength=theme.px(app, 176))
+    summary.pack(anchor="w")
+    when = record.get("updated") or ""
+    if when:
+        tk.Label(box, text=when, bg=bg, fg=theme.MUTED, font=theme.font(8)).pack(anchor="w")
+    btn = ttk.Button(box, text="接着办", style="Quiet.TButton",
+                     command=lambda r=record: _continue_task(app, r))
+    btn.pack(anchor="w", pady=(2, 0))
+    app.pending_task_btn = btn
+    app.pending_task_summary = summary
+    return box
+
+
+def _task_strip(app):
+    """重启后在对话区顶部显示「上次算到哪」与「接着办」（仅普通对话，且没有已展示的对话内容）。"""
+    chat = getattr(app, "agent_chat", None)
+    if chat is None or getattr(app, "loaded_subject", None):
+        return None
+    if chat.get("1.0", "end").strip():
+        return None
+    from . import tasks
+    try:
+        record = tasks.latest(app.store)
+    except Exception:
+        return None
+    if not record or record.get("scope") != "general":
+        return None
+    if getattr(app, "pending_task_box", None) is not None:
+        return None
+    chat.configure(state="normal")
+    card = _task_card(app, chat, record)
+    chat.window_create("end", window=card, padx=theme.px(app, 34), pady=theme.px(app, 6))
+    chat.insert("end", "\n", "gap")
+    chat.configure(state="disabled")
+    app.pending_task_box = card
+    return card
+
+
+def _continue_task(app, record):
+    """「接着办」：不直接沿用旧结论。先重新选表、核对指纹，再按当前文件重算。"""
+    from . import order_flow, tasks, workspace_tools
+    if app.busy or app.agent_running:
+        return
+    if record.get("kind") == "order_receipt":
+        if getattr(app, "_continue_running", False):
+            return
+        app._continue_running = True
+        try:
+            path = workspace_tools.select_file(app, title="重新选择上次的订单表（用于核对）",
+                                               types=[("Excel 工作簿", "*.xlsx")])
+            if not path:
+                return
+            # 文件对话框只是返回了路径；要像正式选文件一样写回授权与本轮附件。
+            path = Path(path)
+            app.office_attachment = path
+            app.office_root = path.parent.resolve()
+            _refresh_send_preview(app, app.loaded_subject)
+            order_flow.after_select(app)
+            verdict = tasks.check(record, path)
+            if verdict != "same":
+                _append_message(app, "warning", tasks.mismatch_message(verdict))
+                # 仍按新表重算，但不套用旧结论。
+            day_text = record.get("day_text") or "今天"
+            _append_message(app, "me", f"接着办：{day_text}的订单")
+            result = order_flow.handle_message(app, day_text, day=order_flow.parse_day(record.get("day")))
+            if result:
+                updated = tasks.save(app.store, record | {"summary": result["summary"], "state": "done"})
+                app.pending_task = updated
+                try:
+                    if app.pending_task_box.winfo_exists():
+                        app.pending_task_summary.configure(text=updated["summary"])
+                except Exception:
+                    pass
+        finally:
+            app._continue_running = False
+        return
+
+
 def _recent(app, query=None):
     rail = getattr(app, "recent_chats", None)
     if rail is None or not getattr(getattr(app, "store", None), "path", None):
@@ -2628,6 +2775,7 @@ def _recent(app, query=None):
     # 仅展示非项目对话，避免在切换客户时显示客户信息。
     if app.loaded_subject:
         return
+    _pending_card(app, rail)
     db = memory_store.Archive(app.store.path.with_name("conversation.sqlite3"))
     if not hasattr(app, "recent_query_var"):
         app.recent_query_var = tk.StringVar(master=app, value="")
@@ -2745,6 +2893,7 @@ def _clear(app):
     app.agent_bubbles.clear()
     app.agent_turn_avatar = None
     app.agent_avatar_canvas = None
+    app.pending_task_box = None
     app.agent_chat.configure(state="disabled")
     app.agent_input.delete("1.0", "end")
     _sync_send_state(app)
@@ -2777,8 +2926,12 @@ def _refresh_send_preview(app, subject):
         return
     store = getattr(app, "store", None)
     draft = app.agent_input.get("1.0", "end-1c").strip()
-    from . import ledger_chat
-    if getattr(app, "office_root", None):
+    from . import ledger_chat, order_flow
+    if getattr(app, "office_attachment", None) is not None and app.loaded_subject is None \
+            and order_flow.is_order_request(draft) \
+            and (getattr(app, "order_result", None) is not None or order_flow.is_order_intent(draft)):
+        label, description = "本地处理", "只在本机读取这张订单表并统计收款，不上传原表、不发给模型。"
+    elif getattr(app, "office_root", None):
         selected = getattr(app, "office_attachment", None) or app.office_root
         label, description = "发送范围", f"仅本轮可用 {selected}，发送工具结果前另行确认。"
     elif _letter_request(draft) and not _annual_request(draft):

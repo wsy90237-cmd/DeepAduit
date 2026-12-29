@@ -233,12 +233,13 @@ def select(app):
         app.office_btn.configure(text="取消办公")
 
 
-def select_file(app):
+def select_file(app, *, title="选择这次要分析的文件", types=None):
+    """选定一个文件作为本轮授权；返回文件路径或 None。调用方负责刷新按钮与预览。"""
     from tkinter import filedialog
     if app.busy or app.agent_running or app.agent_prompt_active:
-        return
-    value = filedialog.askopenfilename(parent=app, title="选择这次要分析的文件",
-                                       filetypes=[("办公文件", "*.xlsx *.docx *.pptx *.pdf *.txt")])
+        return None
+    value = filedialog.askopenfilename(parent=app, title=title,
+                                       filetypes=types or [("办公文件", "*.xlsx *.docx *.pptx *.pdf *.txt")])
     if value:
         path = Path(value)
         root = path.parent.resolve()
@@ -247,6 +248,8 @@ def select_file(app):
         label = path.name if len(path.name) <= 16 else path.name[:10]+"…"+path.suffix
         app.office_btn.configure(text=label+"  ×")
         app.agent_input.focus_set()
+        return path
+    return None
 
 
 def ask(app, cancelled, message):
