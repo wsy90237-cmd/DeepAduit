@@ -33,6 +33,9 @@ class Archive:
                     scope TEXT, thread TEXT, url TEXT, PRIMARY KEY(scope, thread));
                 CREATE TABLE IF NOT EXISTS prefs(
                     id INTEGER PRIMARY KEY, scope TEXT, value TEXT, UNIQUE(scope, value));
+                CREATE TABLE IF NOT EXISTS threads(
+                    scope TEXT, thread TEXT, title TEXT DEFAULT '', pinned INTEGER DEFAULT 0,
+                    PRIMARY KEY(scope, thread));
             """)
 
     def sql(self, query, params=()):
@@ -48,6 +51,55 @@ class Archive:
     def latest(self, scope):
         rows = self.sql("SELECT thread FROM turns WHERE scope=? ORDER BY id DESC LIMIT 1", (scope,))
         return rows[0][0] if rows else uuid4().hex
+
+    def _exists(self, scope, thread):
+        return bool(self.sql("SELECT 1 FROM turns WHERE scope=? AND thread=? LIMIT 1", (scope, thread)))
+
+    def rename(self, scope, thread, title):
+        if not self._exists(scope, thread):
+            return False
+        title = str(title or "").strip()[:60]
+        self.sql("INSERT INTO threads(scope,thread,title) VALUES(?,?,?) "
+                 "ON CONFLICT(scope,thread) DO UPDATE SET title=excluded.title", (scope, thread, title))
+        return True
+
+    def pin(self, scope, thread, pinned=True):
+        if not self._exists(scope, thread):
+            return False
+        self.sql("INSERT INTO threads(scope,thread,pinned) VALUES(?,?,?) "
+                 "ON CONFLICT(scope,thread) DO UPDATE SET pinned=excluded.pinned",
+                 (scope, thread, 1 if pinned else 0))
+        return True
+
+    def _auto_title(self, scope, thread):
+        questions = [q for (q,) in self.sql(
+            "SELECT question FROM turns WHERE scope=? AND thread=? ORDER BY id", (scope, thread))]
+        if not questions:
+            return "新对话"
+        title = " ".join(questions[0].split())
+        if title in {"你好", "你好。", "嗨", "hi", "您好", "啊", "嗯", "哦", "在吗", "hello"} and len(questions) > 1:
+            title = " ".join(questions[1].split())
+        if len(title) <= 1:
+            title = "新对话"
+        return re.split("[。！？\\n]", title, maxsplit=1)[0] or title
+
+    def threads(self, scope, query=""):
+        word = str(query or "").strip()
+        rows = self.sql("SELECT thread, max(id) FROM turns WHERE scope=? GROUP BY thread", (scope,))
+        meta = {thread: (title or "", pinned) for thread, title, pinned in
+                self.sql("SELECT thread,title,pinned FROM threads WHERE scope=?", (scope,))}
+        found = []
+        for thread, last in rows:
+            custom, pinned = meta.get(thread, ("", 0))
+            if word and word not in custom and not self.sql(
+                    "SELECT 1 FROM turns WHERE scope=? AND thread=? AND (instr(question,?) OR instr(reply,?)) LIMIT 1",
+                    (scope, thread, word, word)):
+                continue
+            found.append((not bool(pinned), -last, thread, custom.strip() or self._auto_title(scope, thread),
+                          bool(pinned)))
+        found.sort()
+        return [{"thread": thread, "title": title, "pinned": pinned}
+                for _, _, thread, title, pinned in found]
 
     def destination(self, scope, thread):
         rows = self.sql("SELECT url FROM destinations WHERE scope=? AND thread=?", (scope, thread))
