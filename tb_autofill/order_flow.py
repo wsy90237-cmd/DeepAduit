@@ -142,7 +142,15 @@ def _rows_text(result):
     return "对应行：\n" + "\n".join(lines) if lines else "没有可展示的对应行。"
 
 
-def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None):
+def _say(app, role, text):
+    """无界面（测试/后台）时跳过追加消息。"""
+    if getattr(app, "agent_chat", None) is None:
+        return
+    from . import agent_ui
+    agent_ui._append_message(app, role, text)
+
+
+def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None, instruction=None):
     """执行一次收款统计：本地计算 → 结果卡 → 待核与对应行。返回结果或 None。"""
     path = getattr(app, "order_path", None) or getattr(app, "office_attachment", None)
     if not path:
@@ -160,18 +168,29 @@ def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None):
     if day is None:
         day, _ = order_stats.business_day(text)
     if exclude is None:
-        exclude = exclusions(text)
+        from . import business_rules
+        parsed = business_rules.parse(text)
+        if parsed:
+            # 文本里带了口令（且调用方没显式传排除集）时，按口令算这一次；「以后」要确认后才落盘。
+            parsed, note = _apply_rules(app, text, getattr(app, "order_scope", None), day)
+            if note:
+                _say(app, "sys", note)
+        # 显式口令优先；没有口令时 _exclude_with 会取当天的「今天不算」再回落到长期规则。
+        exclude = _exclude_with(app, text, day, parsed)
+        # 「这次」只影响这一问，不污染后续跟话。
+        app.order_instruction = None
     previous = getattr(app, "order_result", None)
     before = previous["net"] if previous is not None else None
     before_exclude = set(getattr(app, "order_exclude", set()) or set())
+    # 每次运行都记下这次实际用的排除集合，撤销/换日跟话才回到正确口径。
+    app.order_exclude = set(exclude)
     app.order_day = day
     result = order_stats.compute(path, sheet["name"], mapping, day, exclude=set(exclude))
     result["exclude"] = sorted(set(exclude))
     app.order_result = result
     app.order_last_text = text
     if getattr(app, "order_stale", False):
-        from . import agent_ui
-        agent_ui._append_message(app, "warning", "文件与上次不同，旧结论已作废，以下按当前文件重新核对。")
+        _say(app, "warning", "文件与上次不同，旧结论已作废，以下按当前文件重新核对。")
         app.order_stale = False
     added = set(exclude) - before_exclude
     if (before is not None and before != result["net"] and set(exclude)
@@ -185,8 +204,7 @@ def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None):
                 parts.append(f"少算{business_rules.LABELS[field]} {_fmt(diff)}")
         if not parts:
             parts.append(f"少收 {_fmt(before - result['net'])} 元")
-        from . import agent_ui
-        agent_ui._append_message(app, "sys", f"{_fmt(before)} → {_fmt(result['net'])}，" + "，".join(parts) + "。")
+        _say(app, "sys", f"{_fmt(before)} → {_fmt(result['net'])}，" + "，".join(parts) + "。")
     # 卡片「撤销」用：记住本次之前的排除集合与净额。
     app.order_before = (before, before_exclude)
     app.order_last_day = result["day"]
@@ -318,6 +336,52 @@ def _base_day(app, text, day):
     return previous or found
 
 
+def _exclude_with(app, text, day, instruction):
+    """给定指令计算要排除的类别：当前明确口令优先，否则回到长期规则（按店铺+事项）。"""
+    from . import business_rules
+    store = getattr(app, "store", None)
+    store_path = getattr(store, "path", None)
+    scope = getattr(app, "order_scope", None)
+    if instruction is None:
+        day_exclude = getattr(app, "order_day_exclude", None) or {}
+        instruction = day_exclude.get(day)
+        if instruction and scope and instruction.get("scope") and instruction["scope"] != scope:
+            instruction = None  # 换店后，别家店的当天口径不沿用
+    if not store_path:
+        if instruction and instruction["value"] is False:
+            return {instruction["field"]}
+        return set()
+    excluded = business_rules.effective_exclude(store_path, scope=scope, day=day, instruction=instruction)
+    if instruction and instruction.get("mode") == "day":
+        # 「今天不算」只限这个业务日：同一业务日后续跟话仍生效（换日即失效）。
+        _set_day_instruction(app, day, instruction, scope)
+    return excluded
+
+
+def _set_day_instruction(app, day, instruction, scope):
+    if not hasattr(app, "order_day_exclude"):
+        app.order_day_exclude = {}
+    day_exclude = dict(app.order_day_exclude or {})
+    day_exclude[day] = {"field": instruction["field"], "mode": "day",
+                        "value": instruction["value"], "scope": scope}
+    app.order_day_exclude = day_exclude
+
+
+def _clear_day_instruction(app, day):
+    day_exclude = dict(getattr(app, "order_day_exclude", None) or {})
+    if day in day_exclude:
+        day_exclude.pop(day)
+        app.order_day_exclude = day_exclude
+
+
+def _resolve_exclude(app, text, day):
+    """按文本解析一次：设置当前指令并返回要排除的类别。"""
+    from . import business_rules
+    instruction = business_rules.parse(text)
+    app.order_instruction = instruction
+    return _exclude_with(app, text, day, instruction)
+
+
 def _apply_rules(app, text, scope, day):
     """解析并应用业务规则口令（V2-M）；「以后」先展示范围，确认后才保存。"""
     from . import business_rules
@@ -325,11 +389,11 @@ def _apply_rules(app, text, scope, day):
     store = getattr(app, "store", None)
     instruction = business_rules.parse(text)
     if not instruction:
-        return getattr(app, "order_exclude", set()), ""
+        return None, ""
     store_path = getattr(store, "path", None)
     if not store_path:
-        return ({instruction["field"]} if not instruction["value"] else set()), ""
-    path = business_rules.path_for(type("S", (), {"path": store_path})())
+        return instruction, ""
+    path = business_rules.path_for(store)
     note = ""
     if instruction["mode"] == "always":
         if not scope:
@@ -347,9 +411,9 @@ def _apply_rules(app, text, scope, day):
             else:
                 instruction = dict(instruction, mode="this")
                 note = "未保存长期规则，这条只对本次生效。"
-    excluded = business_rules.effective_exclude(store_path, scope=scope, day=day, instruction=instruction)
     app.order_instruction = instruction
-    return excluded, note
+    # 已保存的长期规则与临时口令都由 _run 交给 _exclude_with 解析；这里只返回本次口令。
+    return instruction, note
 
 
 def handle_message(app, text, *, mapping=None, sheet_name=None, day=None):
@@ -373,17 +437,12 @@ def handle_message(app, text, *, mapping=None, sheet_name=None, day=None):
                                              ("amount", "金额"), ("status", "状态"))
                    if role not in sheet["mapping"]]
         if missing:
-            from . import agent_ui
-            agent_ui._append_message(app, "agent", "这张表还缺：" + "、".join(missing) + "列，暂时算不了。"
-                                     "请确认表头或换一张表。")
+            _say(app, "agent", "这张表还缺：" + "、".join(missing) + "列，暂时算不了。"
+                 "请确认表头或换一张表。")
             return None
-    scope = getattr(app, "order_scope", None)
-    excluded, note = _apply_rules(app, text, scope, day)
-    app.order_exclude = excluded
-    if note:
-        from . import agent_ui
-        agent_ui._append_message(app, "sys", note)
-    return _run(app, text, mapping=mapping, sheet_name=sheet["name"], day=day, exclude=excluded)
+    # 本次计算统一走「当前口令优先、否则长期规则」的解析，避免临时指令在保存后丢失。
+    return _run(app, text, mapping=mapping, sheet_name=sheet["name"], day=day, exclude=None,
+                instruction=None)
 
 
 def undo(app):
@@ -391,11 +450,13 @@ def undo(app):
     before, previous_exclude = getattr(app, "order_before", (None, None))
     if previous_exclude is None:
         return None
+    day = getattr(app, "order_day", None)
+    # 撤销后不再保留当天的临时口令，避免后续跟话把撤销过的排除又带回来。
+    _clear_day_instruction(app, day)
     app.order_exclude = set(previous_exclude)
     app.order_instruction = None
-    day = getattr(app, "order_day", None)
     result = _run(app, getattr(app, "order_last_text", ""), mapping=getattr(app, "order_mapping", None),
-                  day=day, exclude=set(previous_exclude))
+                  day=day, exclude=set(previous_exclude), instruction=None)
     app.order_before = (before, set(previous_exclude))
     return result
 
@@ -468,6 +529,10 @@ def _show_card(app, result, *, rows_text=""):
         on_forget=lambda: forget(app),
         on_use=lambda s: (app.agent_input.delete("1.0", "end"), app.agent_input.insert("1.0", s),
                           agent_ui._sync_send_state(app)))
+    if chat is None:
+        app.order_card = card
+        app.order_cards.append(card)
+        return card
     chat.configure(state="normal")
     chat.window_create("end", window=card, padx=theme.px(app, 34), pady=theme.px(app, 6))
     chat.insert("end", "\n", "gap")

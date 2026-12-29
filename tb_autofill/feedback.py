@@ -111,7 +111,12 @@ def attach(chat, text):
 
     def send(verdict, reason=""):
         state["id"] = record(path, verdict, reason)
-        say("已记下" if verdict == "useful" else "已记下，下次说短一点", "#B5520D")
+        if verdict == "useful":
+            say("已记下")
+        elif reason:
+            say("已记下，下次按这个改")
+        else:
+            say("已记下")
         for child in holder.winfo_children():
             if child.cget("text") == "撤销":
                 child.configure(command=lambda: (undo(path), say("已撤销")))
