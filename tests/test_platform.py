@@ -21,6 +21,13 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(seen[0]["model"], "chosen")
         self.assertNotIn("甲", str(seen))
 
+    def test_wechat_follow_up(self):
+        history = [{"role": "user", "content": "用微信告诉同事"}]
+        self.assertTrue(conversation.wechat("再短点", history))
+        self.assertFalse(conversation.wechat("给同事改成正式邮件", history))
+        self.assertFalse(conversation.wechat("再短点", history + [
+            {"role": "user", "content": "改成邮件"}]))
+
     def test_archive(self):
         from tempfile import TemporaryDirectory
         from pathlib import Path
@@ -146,6 +153,7 @@ class PlatformTests(unittest.TestCase):
         history = [{"role":"user", "content":"帮我写微信催客户发流水"}]
         self.assertTrue(conversation.drafting("再短一点", history))
         self.assertFalse(conversation.drafting("今天吃什么", history))
+        self.assertIn("总额", conversation.messages("对方只关心总额，再短点", history, "")[0]["content"])
         self.assertIn("材料时间范围", conversation.messages("再短一点", history, "")[0]["content"])
 
     def test_recent_scope_and_numeric_excel(self):
@@ -167,3 +175,57 @@ class PlatformTests(unittest.TestCase):
                 self.assertEqual(list(book.active.values)[1:], [("001",400),("002",1250.32)])
             finally:
                 book.close()
+
+    def test_full_sheet_grouping_and_recheck(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from threading import Event
+        from decimal import Decimal
+        from openpyxl import Workbook
+        from tb_autofill import office, workspace_tools
+        from tb_autofill.permissions import Permissions
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            file = root/"source.xlsx"
+            book = Workbook()
+            book.active.append(["月份", "金额", "备注"])
+            for i in range(153):
+                book.active.append(["2月" if i%2 else "1月", 0.11, "private"])
+            book.save(file)
+            self.assertNotIn("private", office.columns(file))
+            self.assertIn("仅节选", office.read(file))
+            args = (root, file.name, '{"group":"月份","amount":"金额","output":"result.xlsx"}')
+            with self.assertRaises(PermissionError):
+                workspace_tools.summarize(*args, Permissions("只读"), "生成result.xlsx", Event())
+            with self.assertRaises(PermissionError):
+                workspace_tools.summarize(*args, Permissions(), "只汇总", Event())
+            out, name = workspace_tools.summarize(*args, Permissions(), "生成result.xlsx", Event())
+            self.assertIn("153 行", out)
+            self.assertIn("16.83", out)
+            self.assertEqual(office.group_sum(root/name,"月份","金额")[2],
+                             {"1月":Decimal("8.47"),"2月":Decimal("8.36")})
+            with self.assertRaises(FileExistsError):
+                workspace_tools.summarize(*args, Permissions(), "生成result.xlsx", Event())
+            for label, value in [("合计",16.83), ("3月","=1+2"), ("3月",None)]:
+                book.active["A155"], book.active["B155"] = label, value
+                book.save(file)
+                with self.assertRaises(ValueError):
+                    office.group_sum(file,"月份","金额")
+            book.close()
+
+    def test_single_attachment_blocks_siblings(self):
+        from threading import Event
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from tb_autofill.permissions import Permissions
+        from tb_autofill.workspace_tools import run
+        class Client:
+            def chat_tools(self, messages, tools):
+                return {"message":{"role":"assistant"}, "tool_calls":[
+                    {"id":"1","arguments":{"action":"read","name":"other.txt"}}]}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root/"other.txt").write_text("secret")
+            result = run(Client(),[{"content":"看看文件"}],root,Permissions(),
+                         lambda msg: self.fail(msg),Event(),attachment=root/"chosen.txt")
+            self.assertIn("未获授权",result)

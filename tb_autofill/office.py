@@ -1,5 +1,6 @@
 """Office 工具只接收用户选定目录中的普通文件名。"""
 import ast
+from decimal import Decimal
 import io
 import math
 import operator
@@ -25,6 +26,69 @@ def target(root, name):
     return p
 
 
+def check_archive(p):
+    if p.stat().st_size > MAX_BYTES:
+        raise ValueError("文件超过 16 MB。")
+    with ZipFile(p) as archive:
+        if sum(x.file_size for x in archive.infolist()) > MAX_BYTES * 4:
+            raise ValueError("文档解压后过大。")
+
+
+def columns(path):
+    from openpyxl import load_workbook
+    check_archive(path)
+    book = load_workbook(path, read_only=True, keep_links=False, data_only=True)
+    try:
+        sheet = book.active
+        sheet.reset_dimensions()
+        header = next(sheet.iter_rows(max_row=1, values_only=True), ())
+        return "活动表首行列名：" + "、".join(str(v) for v in header if v is not None)
+    finally:
+        book.close()
+
+
+def group_sum(path, group, amount, cancelled=None):
+    """按首行列名聚合当前表全部明细。遇到不能确认的金额就停止。"""
+    from openpyxl import load_workbook
+    if path.suffix.lower() != ".xlsx" or not group or not amount or group == amount:
+        raise ValueError("请指定不同的分组列和金额列。")
+    check_archive(path)
+    book = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+    try:
+        sheet = book.active
+        sheet.reset_dimensions()
+        rows = sheet.iter_rows()
+        header = [str(c.value or "").strip() for c in next(rows, ())]
+        if header.count(group) != 1 or header.count(amount) != 1:
+            raise ValueError("请使用首行中唯一的分组列和金额列。")
+        g, a = header.index(group), header.index(amount)
+        sums = {}
+        count = 0
+        for i, row in enumerate(rows, 2):
+            if cancelled and cancelled.is_set():
+                raise InterruptedError
+            if not any(c.value is not None for c in row):
+                continue
+            if len(row) <= max(g, a) or any(row[j].data_type in {"f","e"} for j in (g,a)):
+                raise ValueError(f"第 {i} 行缺列、含公式或错误，未生成汇总。")
+            label = str(row[g].value if row[g].value is not None else "").strip()
+            if not label or re.search(r"合计|小计|总计", label):
+                raise ValueError(f"第 {i} 行分组为空或疑似合计行，请先核对。")
+            value = str(row[a].value).strip()
+            if not re.fullmatch(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", value):
+                raise ValueError(f"第 {i} 行金额无法确认。")
+            number = Decimal(value.replace(",", ""))
+            sums[label] = sums.get(label, Decimal(0)) + number
+            count += 1
+        if not count:
+            raise ValueError("没有可汇总的明细行。")
+        if len(sums) > 499 or any(len(v.as_tuple().digits) > 15 for v in sums.values()):
+            raise ValueError("分组过多或结果超出 Excel 有效精度。")
+        return sheet.title, count, sums
+    finally:
+        book.close()
+
+
 def read(p):
     if p.stat().st_size > MAX_BYTES:
         raise ValueError("文件超过 16 MB。")
@@ -34,17 +98,17 @@ def read(p):
     if ext == ".pdf":
         from pypdf import PdfReader
         return "\n".join(page.extract_text() or "" for page in PdfReader(p).pages[:12])[:6000]
-    with ZipFile(p) as archive:
-        if sum(x.file_size for x in archive.infolist()) > MAX_BYTES * 4:
-            raise ValueError("文档解压后过大。")
+    check_archive(p)
     if ext == ".xlsx":
         from openpyxl import load_workbook
         book = load_workbook(p, data_only=True, read_only=True, keep_links=False)
         try:
-            return "\n".join("\t".join("" if v is None else str(v) for v in row)
+            body = "\n".join("\t".join("" if v is None else str(v) for v in row)
                              for row in book.active.iter_rows(max_row=min(book.active.max_row or 100, 100),
                                                              max_col=min(book.active.max_column or 20, 20),
-                                                             values_only=True))[:6000]
+                                                             values_only=True))
+            limited = (book.active.max_row or 101) > 100 or (book.active.max_column or 21) > 20 or len(body) > 5900
+            return ("【仅节选，不能作为全表汇总依据。请用 group_sum】\n" if limited else "") + body[:5900]
         finally:
             book.close()
     if ext == ".docx":

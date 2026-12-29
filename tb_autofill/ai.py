@@ -415,8 +415,13 @@ class DeepSeekClient:
 
 
     def general_chat(self, messages):
-        from .conversation import drafting
+        from .conversation import drafting, wechat
         writing = drafting(messages[-1]["content"], messages[:-1])
+        if writing and wechat(messages[-1]["content"], messages[:-1]):
+            # 让写作要求紧邻本轮消息，避免沿用上一轮工具报告的格式。
+            instruction = ("代拟一条可以直接发送的微信。用日常说话的语气。用户只要结果时，省略主语和处理过程。原文没有单位的数字不要加元。"
+                           "除非本轮明确要求，不要出现文件名、行数或各项明细。只输出消息正文。")
+            messages = [*messages[:-1], {"role": "user", "content": instruction + "\n" + messages[-1]["content"]}]
         response = self._request("/chat/completions", {
             "model": self.model, "messages": messages, "stream": False,
             "temperature": 0.2 if writing else 0.55, "max_tokens": 2048,

@@ -269,9 +269,16 @@ def build(app):
     store = getattr(app, "store", None)
     app.assistant_permissions = permissions.Permissions()
 
+    def select_file():
+        try:
+            workspace_tools.select_file(app)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("无法添加文件", str(exc), parent=app)
+        _refresh_send_preview(app, app.loaded_subject)
+
     def select_office():
         if getattr(app, "office_root", None):
-            app.office_root = None
+            app.office_root = app.office_attachment = None
             app.office_btn.configure(text="办公")
         else:
             workspace_tools.select(app)
@@ -298,7 +305,8 @@ def build(app):
 
     def attachment_options():
         actions = [("添加账表或模板…", lambda: ledger_chat.browse(app)),
-                   ("取消办公目录" if getattr(app, "office_root", None) else "选择办公目录…", select_office),
+                   ("分析单个文件…", select_file),
+                   ("取消本轮授权" if getattr(app, "office_root", None) else "选择办公目录…", select_office),
                    ("读取桌面余额表", lambda: ledger_chat.discover(app, "读取桌面余额表")),
                    ("打开鼎信诺账套", lambda: ledger_chat.discover(app)),
                    ("试跑底稿", lambda: suggest(app, "读取桌面上的余额表和序时簿，试跑全套底稿")),
@@ -317,6 +325,7 @@ def build(app):
     plus.pack(side="left")
     app.attachment_btn = plus
     app.office_btn = flat("办公", select_office)
+    app.select_office_file = select_file
 
     def choose_mode(mode):
         if app.busy or app.agent_running or app.agent_prompt_active:
@@ -891,7 +900,7 @@ def _append_message(app, role, text):
         _scroll_latest(app)
 
 
-def _show_delivery(app, count, *, folder=None, details=()):
+def _show_delivery(app, count, *, folder=None, details=(), files=()):
     if not count:
         return
     chat = app.agent_chat
@@ -903,6 +912,17 @@ def _show_delivery(app, count, *, folder=None, details=()):
         except OSError as exc:
             messagebox.showerror("无法打开", str(exc), parent=app)
 
+    if files:
+        chat.configure(state="normal")
+        for path in files:
+            link = ttk.Button(chat, text=f"打开  {path.name}", style="Quiet.TButton",
+                              command=lambda p=path: open_result(p))
+            chat.window_create("end", window=link, padx=theme.px(app, 38))
+            chat.insert("end", "\n")
+        chat.configure(state="disabled")
+        if follow:
+            _scroll_latest(app)
+        return
     button = ttk.Button(chat, text=f"文件夹 · {count} 项" if folder else f"查看 {count} 个文件",
                         style="Quiet.TButton",
                         command=lambda: open_result(folder) if folder else app.agent_arrange(show_details=True))
@@ -1012,7 +1032,7 @@ def _refresh_shortcuts(app):
                      icon="notes").pack(side="left", padx=4)
     else:
         theme.Action(bar, "写作", lambda: suggest(app, "帮我写一段"), icon="write").pack(side="left")
-        theme.Action(bar, "分析文件", app.office_btn.invoke, icon="report").pack(side="left")
+        theme.Action(bar, "分析文件", app.select_office_file, icon="report").pack(side="left")
         theme.Action(bar, "审计", app.attachment_btn.invoke, icon="papers").pack(side="left")
     app.agent_shortcut_state = state
     for button in bar.pack_slaves():
@@ -1677,13 +1697,18 @@ def _general_chat(app, text):
     preview = f"{client.base_url} · {client.model}\n仅发送本条消息和 {len(history)} 条当前范围的对话与偏好，不自动附加账表。"
     root = getattr(app, "office_root", None)
     extension = None
-    if root and getattr(app.store, "path", None):
+    attachment = getattr(app, "office_attachment", None) if root else None
+    if root and not attachment and getattr(app.store, "path", None):
         extension = extensions.Extensions(app.store.path.with_name("extensions.sqlite3"))
         preview += "\n工具名称：" + "、".join(extension.actions)
     if root:
-        preview += f"\n本轮可操作目录 {root}。工具结果发送前另行确认。"
-        app.office_root = None
+        if attachment:
+            preview += f"\n本轮仅读取 {attachment.name}。可按明确文件名在原目录新建结果。文件内容发送前另行确认。"
+        else:
+            preview += f"\n本轮可操作目录 {root}。工具结果发送前另行确认。"
+        app.office_root = app.office_attachment = None
         app.office_btn.configure(text="办公")
+        app.office_btn.pack_forget()
     if archive and history and key != "general":
         preview += "\n包含本项目历史，可能涉及客户和金额。"
     consent = (client.base_url, client.model, thread if archive else None)
@@ -1692,6 +1717,7 @@ def _general_chat(app, text):
             "发送给模型", preview + ("\n此对话后续普通消息及历史将发送至同一模型。切换模型或新建对话后会重新确认。" if ordinary else ""), parent=app):
         return _append_message(app, "agent", "已取消，消息未发送。")
     app.chat_consent = consent if ordinary else None
+    created = []
     cancelled = app.general_cancel = threading.Event()
     app.agent_stop_btn.pack(side="right")
     app.agent_stop_btn.configure(state="normal")
@@ -1712,11 +1738,13 @@ def _general_chat(app, text):
         if not archive:
             app.general_history = [*history, messages[-1], {"role": "assistant", "content": reply}]
         _append_message(app, "agent", reply)
+        if created:
+            _show_delivery(app, len(created), files=created)
 
     def work():
         if root:
             return workspace_tools.run(client, messages, root, permissions.policy(app),
-                                       lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension)
+                                       lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension, attachment, created)
         return client.general_chat(messages)
     app._async("正在回复…", work, finish, guard_context=False, on_error=finish)
 
@@ -1766,7 +1794,7 @@ def _send(app):
                           on_error=lambda exc: _append_message(app, "warning", str(exc)))
     if getattr(app, "office_root", None):
         if _local_only(text):
-            app.office_root = None
+            app.office_root = app.office_attachment = None
             app.office_btn.pack_forget()
             return _append_message(app, "agent", "这条要求离线处理，未向模型发送消息或目录内容。")
         return _general_chat(app, text)
@@ -2222,7 +2250,7 @@ def _clear(app):
         app.memory_scope = memory_store.scope(app)
         app.memory_thread = uuid4().hex
     if getattr(app, "office_root", None):
-        app.office_root = None
+        app.office_root = app.office_attachment = None
         app.office_btn.configure(text="办公")
     if getattr(app, "permission_picker", None):
         app.permission_picker.configure(text="标准  ▾")
@@ -2272,7 +2300,8 @@ def _refresh_send_preview(app, subject):
     draft = app.agent_input.get("1.0", "end-1c").strip()
     from . import ledger_chat
     if getattr(app, "office_root", None):
-        label, description = "办公 · 发送范围", f"仅本轮可用 {app.office_root}，发送工具结果前另行确认。"
+        selected = getattr(app, "office_attachment", None) or app.office_root
+        label, description = "发送范围", f"仅本轮可用 {selected}，发送工具结果前另行确认。"
     elif _letter_request(draft) and not _annual_request(draft):
         label, description = "本地处理", "仅生成草稿，不发送函件或提交调整。"
     elif (_annual_request(draft) and not _local_only(draft) and store and store.data.get("ai_enabled")
