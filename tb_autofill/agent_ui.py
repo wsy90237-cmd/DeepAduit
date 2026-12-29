@@ -451,6 +451,7 @@ def build(app):
     def attachment_options():
         actions = [("添加账表或模板…", lambda: ledger_chat.browse(app)),
                    ("分析单个文件…", select_file),
+                   ("两表对账…", lambda: __import__("tb_autofill.reconcile_ui", fromlist=["open_dialog"]).open_dialog(app)),
                    ("取消本轮授权" if getattr(app, "office_root", None) else "选择办公目录…", select_office),
                    ("读取桌面余额表", lambda: ledger_chat.discover(app, "读取桌面余额表")),
                    ("打开鼎信诺账套", lambda: ledger_chat.discover(app)),
