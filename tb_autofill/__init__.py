@@ -16,4 +16,5 @@ PRODUCT_MODULES = (
     "agent", "agent_checkpoints", "agent_paths", "agent_tools", "agent_ui", "ledger_chat", "file_drop",
     "bank_evidence", "bank_evidence_ui", "bank_listing", "evidence_draft", "evidence_ownership", "evidence_project",
     "evidence_ui", "pdf_text",
+    "sheets", "reconcile", "result_card",
 )

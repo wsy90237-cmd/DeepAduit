@@ -21,6 +21,53 @@ class AIError(Exception):
     pass
 
 
+class StreamCancelled(AIError):
+    """用户停止或会话切换导致流式回复中止；界面保留已显示片段。"""
+
+
+def sse_events(chunks):
+    """把任意切分的字节块还原为 SSE data 事件文本。
+
+    行按字节缓冲后再解码，汉字被 TCP 拆成半个字节也不会乱码；
+    多行 data: 用换行拼接，注释行与 event:/id:/retry: 行忽略。
+    """
+    buffer = b""
+    data = []
+    for chunk in chunks:
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        buffer += chunk
+        while True:
+            index = buffer.find(b"\n")
+            if index < 0:
+                break
+            line, buffer = buffer[:index], buffer[index + 1:]
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            if not line:
+                if data:
+                    yield "\n".join(data)
+                    data = []
+                continue
+            if line.startswith(b":"):
+                continue
+            text = line.decode("utf-8", "replace")
+            if text.startswith("data:"):
+                value = text[5:]
+                if value.startswith(" "):
+                    value = value[1:]
+                data.append(value)
+    if buffer:
+        line = buffer.rstrip(b"\r")
+        if line.startswith(b"data:"):
+            text = line[5:].decode("utf-8", "replace")
+            if text.startswith(" "):
+                text = text[1:]
+            data.append(text)
+    if data:
+        yield "\n".join(data)
+
+
 # 审计专属通道的边界：只接受会计、审计、报表口径相关问题。
 AUDIT_TERMS = (
     "审计", "会计", "科目", "报表", "余额", "发生额", "凭证", "附注", "底稿", "勾稽", "借贷",
@@ -414,13 +461,20 @@ class DeepSeekClient:
             raise AIError("AI 返回未通过本地校验，未采纳任何建议。") from None
 
 
-    def general_chat(self, messages):
+    def general_chat(self, messages, *, on_delta=None, cancel=None):
         from .conversation import drafting
         writing = drafting(messages[-1]["content"], messages[:-1])
-        response = self._request("/chat/completions", {
-            "model": self.model, "messages": messages, "stream": False,
-            "temperature": 0.2 if writing else 0.55, "max_tokens": 2048,
-        })
+        temperature = 0.2 if writing else 0.55
+        if on_delta is None and cancel is None:
+            response = self._request("/chat/completions", {
+                "model": self.model, "messages": messages, "stream": False,
+                "temperature": temperature, "max_tokens": 2048,
+            })
+            return self._reply_text(response)
+        return self._stream_chat(messages, temperature, on_delta, cancel)
+
+    @staticmethod
+    def _reply_text(response):
         try:
             choice = response["choices"][0]
             reply = choice["message"]["content"]
@@ -429,6 +483,140 @@ class DeepSeekClient:
         except (KeyError, IndexError, TypeError):
             pass
         raise AIError("回复不完整，请缩短问题或检查模型配置。")
+
+    def abort(self):
+        """从其他线程中止当前流式请求：关闭响应让阻塞读取立即退出。"""
+        self._aborted = True
+        response = getattr(self, "_response", None)
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    def _stream_chat(self, messages, temperature, on_delta, cancel):
+        payload = {"model": self.model, "messages": messages, "stream": True,
+                   "temperature": temperature, "max_tokens": 2048}
+        self._aborted = False
+        self._response = None
+
+        def stopped():
+            return self._aborted or (cancel is not None and cancel.is_set())
+
+        def check():
+            if stopped():
+                raise StreamCancelled("已停止接收回复。")
+
+        def emit(text):
+            if on_delta is not None and text:
+                on_delta(text)
+
+        check()
+        if self.transport:
+            try:
+                result = self.transport("/chat/completions", payload)
+                if isinstance(result, dict):
+                    reply = self._reply_text(result)
+                    emit(reply)
+                    return reply
+                return self._consume_stream(result, emit, check, cancel, host="")
+            except (StreamCancelled, AIError):
+                raise
+            except (socket.timeout, TimeoutError):
+                if stopped():
+                    raise StreamCancelled("已停止接收回复。") from None
+                raise AIError("模型服务响应超时，请稍后重试。") from None
+            except (urllib.error.URLError, OSError, ValueError, UnicodeError) as exc:
+                if stopped():
+                    raise StreamCancelled("已停止接收回复。") from None
+                raise AIError("模型服务连接中断，请稍后重试。") from None
+
+        host, port, _base = netdiag.endpoint_parts(self.base_url)
+        proxy, _source = netdiag.resolve_proxy(self.base_url + "/chat/completions")
+        try:
+            self._preflight(proxy or f"{host}:{port}")
+            handlers = [_NoRedirect]
+            if proxy:
+                handlers.append(urllib.request.ProxyHandler({"http": f"http://{proxy}", "https": f"http://{proxy}"}))
+            opener = urllib.request.build_opener(*handlers)
+            request = urllib.request.Request(self.base_url + "/chat/completions", data=json.dumps(
+                payload, ensure_ascii=False).encode("utf-8"), headers={
+                    "Authorization": "Bearer " + self.key, "Content-Type": "application/json",
+                    "Accept": "text/event-stream"})
+            with opener.open(request, timeout=netdiag.READ_TIMEOUT) as response:
+                self._response = response
+                check()
+                kind = str(response.headers.get("Content-Type") or "").lower()
+                if "text/event-stream" not in kind:
+                    raw = response.read(2_000_001)
+                    if len(raw) > 2_000_000:
+                        raise AIError("AI 返回过大，请减少本次选中的条目")
+                    reply = self._reply_text(json.loads(raw))
+                    emit(reply)
+                    return reply
+                return self._consume_stream(response, emit, check, cancel, host=host)
+        except (StreamCancelled, AIError):
+            raise
+        except urllib.error.HTTPError as exc:
+            if stopped():
+                raise StreamCancelled("已停止接收回复。") from None
+            raise AIError(self._http_error(exc)) from None
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
+            if stopped():
+                raise StreamCancelled("已停止接收回复。") from None
+            raise AIError(netdiag.describe_failure(exc, host)) from None
+        except (ValueError, UnicodeError):
+            if stopped():
+                raise StreamCancelled("已停止接收回复。") from None
+            raise AIError("模型服务返回了无法解析的内容，本地结果未改变。") from None
+        finally:
+            self._response = None
+
+    def _consume_stream(self, chunks, emit, check, cancel, *, host=""):
+        parts, finished, size = [], False, 0
+        try:
+            for event in sse_events(chunks):
+                check()
+                if event.strip() == "[DONE]":
+                    break
+                if not event.strip():
+                    continue
+                try:
+                    data = json.loads(event)
+                except ValueError:
+                    raise AIError("模型服务返回了无法解析的内容，本地结果未改变。") from None
+                if not isinstance(data, dict):
+                    continue
+                choices = data.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
+                choice = choices[0] if isinstance(choices[0], dict) else {}
+                delta = choice.get("delta") or {}
+                content = delta.get("content") if isinstance(delta, dict) else None
+                if isinstance(content, str) and content:
+                    size += len(content)
+                    if size > 2_000_000:
+                        raise AIError("AI 返回过大，请减少本次选中的条目")
+                    parts.append(content)
+                    emit(content)
+                if choice.get("finish_reason"):
+                    finished = choice.get("finish_reason") == "stop"
+            check()
+        except (StreamCancelled, AIError):
+            raise
+        except (socket.timeout, TimeoutError):
+            if self._aborted or (cancel is not None and cancel.is_set()):
+                raise StreamCancelled("已停止接收回复。") from None
+            raise AIError("模型服务响应超时，请稍后重试。") from None
+        except (urllib.error.URLError, OSError, ValueError, UnicodeError) as exc:
+            if self._aborted or (cancel is not None and cancel.is_set()):
+                raise StreamCancelled("已停止接收回复。") from None
+            message = netdiag.describe_failure(exc, host) if host else "模型服务连接中断，请稍后重试。"
+            raise AIError(message) from None
+        reply = "".join(parts).strip()
+        if not finished or not reply:
+            raise AIError("回复不完整，请缩短问题或检查模型配置。")
+        return reply
 
     def converse(self, question, history=None, context=None):
         """审计专属对话：只回答审计域问题，并给出「改动提案」。

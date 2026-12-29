@@ -206,6 +206,7 @@ def build(app):
     page = app.pages["agent"]
     page.columnconfigure(0, weight=1)
     app.agent_events = []
+    app.general_stream = None
     app.agent_result = None
     app.agent_running = False
     app.agent_runtime = None
@@ -1054,10 +1055,109 @@ def _append_message(app, role, text):
                 app.agent_chat.window_create("end", window=canvas, align="top")
                 app.agent_turn_avatar = canvas
                 _start_avatar(app, canvas)
-        _insert_prose(app, str(text).strip(), role)
+        body = str(text).strip()
+        _insert_prose(app, body, role)
+        if role == "agent" and body:
+            _attach_copy(app, body)
     app.agent_chat.configure(state="disabled")
     if follow:
         _scroll_latest(app)
+
+
+def _attach_copy(app, text):
+    """助手回复下方低调的复制操作：只复制正文，短暂提示“已复制”，不弹窗。"""
+    chat = app.agent_chat
+    label = tk.Label(chat, text="复制", bg=BG, fg=SEC, font=theme.font(9),
+                     cursor="hand2", padx=theme.px(app, 6), pady=theme.px(app, 2))
+
+    def reset():
+        label._reset = None
+        try:
+            label.configure(text="复制", fg=SEC)
+        except tk.TclError:
+            pass
+
+    def copy(_event=None):
+        try:
+            app.clipboard_clear()
+            app.clipboard_append(text)
+            app.update_idletasks()
+        except tk.TclError:
+            return
+        label.configure(text="已复制", fg=theme.OK)
+        if getattr(label, "_reset", None) is not None:
+            app.after_cancel(label._reset)
+        label._reset = app.after(1200, reset)
+
+    label.bind("<Button-1>", copy)
+    label.bind("<Enter>", lambda _e: label.configure(fg=theme.INK) if label.cget("text") == "复制" else None)
+    label.bind("<Leave>", lambda _e: label.configure(fg=SEC) if label.cget("text") == "复制" else None)
+    label.copy = copy
+    chat.window_create("end", window=label, padx=theme.px(app, 30), pady=theme.px(app, 2))
+    chat.insert("end", "\n", "gap")
+    return label
+
+
+def _general_stream_begin(app, session):
+    """收到首段正文时创建唯一的回复区域与头像，之后的增量都追加到同一处。"""
+    if session.get("visible"):
+        return
+    chat = app.agent_chat
+    _hide_welcome(app)
+    _remove_actions(app)
+    chat.configure(state="normal")
+    if getattr(app, "agent_turn_avatar", None) is None:
+        canvas = _avatar_canvas(app)
+        if canvas is not None:
+            chat.window_create("end", window=canvas, align="top")
+            app.agent_turn_avatar = canvas
+            _start_avatar(app, canvas)
+    session["start"] = chat.index("end-1c")
+    session["visible"] = True
+    chat.configure(state="disabled")
+
+
+def _flush_general_stream(app, session):
+    session["flush_pending"] = False
+    if getattr(app, "general_stream", None) is not session or session.get("closed"):
+        return
+    chunk = "".join(session["buffer"])
+    session["buffer"].clear()
+    if not chunk:
+        return
+    if not session.get("visible"):
+        _general_stream_begin(app, session)
+    chat = app.agent_chat
+    follow = chat.yview()[1] >= 0.999 or getattr(app, "follow_trial", False)
+    chat.configure(state="normal")
+    chat.insert("end", chunk, "agent")
+    chat.configure(state="disabled")
+    session["shown"] += chunk
+    if follow:
+        _scroll_latest(app)
+
+
+def _finish_general_stream(app, session, text, status):
+    """status: ok 完整成功；stopped 停止；interrupted 中断；discard 丢弃。"""
+    chat = app.agent_chat
+    visible = session.get("visible")
+    if visible:
+        chat.configure(state="normal")
+        chat.delete(session["start"], "end-1c")
+        if status == "ok":
+            body = text.strip()
+            _insert_prose(app, body, "agent")
+            _attach_copy(app, body)
+        elif status in {"stopped", "interrupted"} and session["shown"].strip():
+            _insert_prose(app, session["shown"].strip(), "agent")
+            chat.insert("end", "已停止\n" if status == "stopped" else "已中断\n", "sys")
+        chat.configure(state="disabled")
+    if status == "ok" and not visible:
+        _append_message(app, "agent", text)
+    elif status == "stopped" and not visible:
+        _append_message(app, "sys", "已停止。")
+    elif status == "interrupted" and not visible:
+        _append_message(app, "sys", "已中断。")
 
 
 def _show_delivery(app, count, *, folder=None, details=(), files=()):
@@ -1889,36 +1989,96 @@ def _general_chat(app, text):
     app.agent_stop_btn.pack(side="right")
     app.agent_stop_btn.configure(state="normal")
 
+    if not ordinary:
+        def finish_tools(value):
+            app.general_cancel = None
+            app.agent_stop_btn.pack_forget()
+            if cancelled.is_set():
+                return _append_message(app, "agent", "已停止接收回复。")
+            if isinstance(value, Exception):
+                reason = str(value) if isinstance(value, ai.AIError) else "模型请求失败，请检查连接。"
+                return _append_message(app, "warning", reason)
+            reply = agent_module.clean_chat_text(value, client.key)
+            if archive:
+                if memory_store.scope(app) != key:
+                    return _append_message(app, "warning", "项目已切换，旧回复已丢弃。")
+                db.save(key, thread, messages[-1]["content"], reply, client.base_url)
+                _recent(app)
+            if not archive:
+                app.general_history = [*history, messages[-1], {"role": "assistant", "content": reply}]
+            _append_message(app, "agent", reply)
+            if created:
+                _show_delivery(app, len(created), files=created)
+
+        def work_tools():
+            if root:
+                return workspace_tools.run(client, messages, root, permissions.policy(app),
+                                           lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension, attachment, created, style=style)
+            return client.general_chat(messages)
+        app._async("正在回复…", work_tools, finish_tools, guard_context=False, on_error=finish_tools)
+        return
+
+    session = {"cancel": cancelled, "client": client, "buffer": [], "shown": "", "visible": False,
+               "start": None, "flush_pending": False, "closed": False, "saved": False}
+    app.general_stream = session
+
+    def flush():
+        _flush_general_stream(app, session)
+
+    def on_delta(chunk):
+        if session["closed"] or getattr(app, "general_stream", None) is not session or not chunk:
+            return
+        session["buffer"].append(chunk)
+        if not session["flush_pending"]:
+            session["flush_pending"] = True
+            app._post(flush)
+
+    def restore_draft(reason):
+        if not app.agent_input.get("1.0", "end-1c"):
+            app.agent_input.insert("1.0", text)
+            _sync_send_state(app)
+            if reason.startswith("模型服务异常"):
+                reason = "模型服务暂时没有响应。"
+            reason += " 原消息已放回输入框，可以重新发送。"
+        return reason
+
     def finish(value):
+        if getattr(app, "general_stream", None) is session:
+            _flush_general_stream(app, session)
+        stale = getattr(app, "general_stream", None) is not session
+        session["closed"] = True
+        if stale:
+            return
+        app.general_stream = None
         app.general_cancel = None
         app.agent_stop_btn.pack_forget()
-        if cancelled.is_set():
-            return _append_message(app, "agent", "已停止接收回复。")
+        partial = session["shown"].strip()
+        if cancelled.is_set() or isinstance(value, ai.StreamCancelled):
+            _finish_general_stream(app, session, "", "stopped")
+            if not partial and not session["visible"] and not app.agent_input.get("1.0", "end-1c"):
+                app.agent_input.insert("1.0", text)
+                _sync_send_state(app)
+            return
         if isinstance(value, Exception):
             reason = str(value) if isinstance(value, ai.AIError) else "模型请求失败，请检查连接。"
-            if ordinary and not app.loaded_subject and not app.agent_input.get("1.0", "end-1c"):
-                app.agent_input.insert("1.0", text)
-                if reason.startswith("模型服务异常"):
-                    reason = "模型服务暂时没有响应。"
-                reason += " 原消息已放回输入框，可以重新发送。"
-            return _append_message(app, "warning", reason)
+            if partial:
+                return _finish_general_stream(app, session, "", "interrupted")
+            return _append_message(app, "warning", restore_draft(reason))
         reply = agent_module.clean_chat_text(value, client.key)
+        if archive and memory_store.scope(app) != key:
+            _finish_general_stream(app, session, "", "discard")
+            return _append_message(app, "warning", "项目已切换，旧回复已丢弃。")
+        _finish_general_stream(app, session, reply, "ok")
         if archive:
-            if memory_store.scope(app) != key:
-                return _append_message(app, "warning", "项目已切换，旧回复已丢弃。")
-            db.save(key, thread, messages[-1]["content"], reply, client.base_url)
-            _recent(app)
-        if not archive:
+            if not session["saved"]:
+                session["saved"] = True
+                db.save(key, thread, messages[-1]["content"], reply, client.base_url)
+                _recent(app)
+        else:
             app.general_history = [*history, messages[-1], {"role": "assistant", "content": reply}]
-        _append_message(app, "agent", reply)
-        if created:
-            _show_delivery(app, len(created), files=created)
 
     def work():
-        if root:
-            return workspace_tools.run(client, messages, root, permissions.policy(app),
-                                       lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension, attachment, created, style=style)
-        return client.general_chat(messages)
+        return client.general_chat(messages, on_delta=on_delta, cancel=cancelled)
     app._async("正在回复…", work, finish, guard_context=False, on_error=finish)
 
 
@@ -2404,6 +2564,16 @@ def _recent(app):
 
 
 def _clear(app):
+    stream = getattr(app, "general_stream", None)
+    if stream is not None and not getattr(app, "agent_running", False):
+        stream["closed"] = True
+        stream["cancel"].set()
+        if stream.get("client") is not None:
+            stream["client"].abort()
+        app.general_stream = None
+        app.general_cancel = None
+        app.agent_stop_btn.pack_forget()
+        app._set_busy(False)
     if app.agent_running or app.busy:
         return
     _dismiss_prompt(app)
@@ -2987,6 +3157,9 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
 def stop(app):
     if getattr(app, "general_cancel", None):
         app.general_cancel.set()
+        stream = getattr(app, "general_stream", None)
+        if stream is not None and stream.get("client") is not None:
+            stream["client"].abort()
         return
     runtime = getattr(app, "agent_runtime", None)
     if runtime is not None:
