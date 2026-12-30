@@ -5,7 +5,9 @@ import sqlite3
 from contextlib import closing
 from uuid import uuid4
 
+from . import memory_sources
 from .agent import clean_chat_text
+from .memory_sources import DIGEST_PREFIX
 
 
 def scope(app):
@@ -36,6 +38,10 @@ class Archive:
                 CREATE TABLE IF NOT EXISTS threads(
                     scope TEXT, thread TEXT, title TEXT DEFAULT '', pinned INTEGER DEFAULT 0,
                     PRIMARY KEY(scope, thread));
+                CREATE TABLE IF NOT EXISTS memories(
+                    id INTEGER PRIMARY KEY, scope TEXT, thread TEXT, turn_id INTEGER,
+                    source TEXT, content TEXT, superseded INTEGER DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS memory_scope ON memories(scope, thread, id);
             """)
 
     def sql(self, query, params=()):
@@ -105,11 +111,29 @@ class Archive:
         rows = self.sql("SELECT url FROM destinations WHERE scope=? AND thread=?", (scope, thread))
         return rows[0][0] if rows else ""
 
-    def save(self, scope, thread, question, reply, destination=""):
+    def save(self, scope, thread, question, reply, destination="", observations=()):
         if destination:
             self.sql("INSERT OR REPLACE INTO destinations VALUES(?,?,?)", (scope, thread, destination))
-        self.sql("INSERT INTO turns(scope,thread,question,reply) VALUES(?,?,?,?)",
-                 (scope, thread, question, reply))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            cursor = db.execute("INSERT INTO turns(scope,thread,question,reply) VALUES(?,?,?,?)",
+                                (scope, thread, question, reply))
+            turn_id = cursor.lastrowid
+            inserted = []
+            for item in memory_sources.extract(question, reply, observations):
+                record = db.execute(
+                    "INSERT INTO memories(scope,thread,turn_id,source,content) VALUES(?,?,?,?,?)",
+                    (scope, thread, turn_id, item["source"], item["content"]))
+                inserted.append(dict(item, id=record.lastrowid))
+            corrections = [item for item in inserted if item["source"] == "user_correction"]
+            if corrections:
+                prior = db.execute(
+                    "SELECT id, content FROM memories WHERE scope=? AND thread=? AND "
+                    "source='assistant_speculation' AND superseded=0 AND id<? ORDER BY id DESC LIMIT 20",
+                    (scope, thread, corrections[0]["id"])).fetchall()
+                for index, (item_id, content) in enumerate(prior):
+                    if index < 6 or any(memory_sources.overlaps(content, item["content"])
+                                        for item in corrections):
+                        db.execute("UPDATE memories SET superseded=1 WHERE id=?", (item_id,))
         for matched in re.finditer(r"(?:以后|今后|下次|记住[，：: ]*)([^。！？\n]{2,100})", question):
             value = matched[1]
             if re.fullmatch(r"(?:请|回答|回复|说话|给我|尽量|都|用|写|时|要|再|点|一些|一点|"
@@ -132,10 +156,20 @@ class Archive:
         return self.sql("SELECT question,reply FROM turns WHERE scope=? AND thread=? "
                         "AND (instr(question,?) OR instr(reply,?)) ORDER BY id", (scope, thread, word, word))
 
-    def context(self, scope, thread, text, limit=12000):
-        turns = self.search(scope, thread)
+    def memories(self, scope, thread, query=""):
+        """按来源列出的记忆条目；superseded 表示已被用户更正的旧推测。"""
+        rows = self.sql("SELECT id, turn_id, source, content, superseded FROM memories "
+                        "WHERE scope=? AND thread=? ORDER BY id", (scope, thread))
+        items = [{"id": item_id, "turn_id": turn_id, "source": source, "content": content,
+                  "superseded": bool(superseded)}
+                 for item_id, turn_id, source, content, superseded in rows]
+        word = str(query or "").strip()
+        if word:
+            items = [item for item in items if word in item["content"]]
+        return items
+
+    def _legacy_context(self, turns, text, limit):
         if sum(len(q)+len(a) for q,a in turns) > limit:
-            # 抽取式压缩，优先保留近期原文、更正与命中问题的旧片段。
             terms = set(re.findall(r"[a-zA-Z0-9]{3,}|[\u4e00-\u9fff]{2}", text))
             def rank(pair):
                 i, (q, a) = pair
@@ -153,6 +187,36 @@ class Archive:
             turns = [(q,a) for i,q,a in sorted(selected)]
         return [{"role": role, "content": value} for q,a in turns
                 for role,value in (("user", q), ("assistant", a))]
+
+    def context(self, scope, thread, text, limit=12000):
+        """返回可发送的历史；带来源标注的摘要与原文并存，压缩时保留来源和限定条件。"""
+        turns = self.search(scope, thread)
+        items = self.memories(scope, thread) if turns else []
+        total = sum(len(q) + len(a) for q, a in turns)
+        if not items:
+            return self._legacy_context(turns, text, limit)
+        significant = any(item["source"] in {"assistant_speculation", "user_correction",
+                                             "tool_observation"} for item in items)
+        if total <= limit and not significant:
+            return self._legacy_context(turns, text, limit)
+        digest_limit = (min(limit, 4000) if total <= limit
+                        else min(limit, max(280, int(limit * 0.65))))
+        digest = memory_sources.build_digest(items, text, digest_limit)
+        remaining = limit - len(digest)
+        raw = self._legacy_context(turns, text, remaining) if remaining > 120 else []
+        if digest:
+            return [{"role": "user", "content": digest}, *raw]
+        return raw if raw else self._legacy_context(turns, text, limit)
+
+
+def pairs(history):
+    """从带摘要的历史消息中取出原始问答对，摘要与偏好提示不计入轮次。"""
+    raw = [item for item in history
+           if not (item.get("role") == "user" and str(item.get("content") or "").startswith(
+               (DIGEST_PREFIX, "以下仅为表达偏好")))]
+    return [(first.get("content", ""), second.get("content", ""))
+            for first, second in zip(raw[::2], raw[1::2])
+            if first.get("role") == "user" and second.get("role") == "assistant"]
 
 
 def current(app):

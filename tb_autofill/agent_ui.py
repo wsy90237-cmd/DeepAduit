@@ -2097,7 +2097,11 @@ def _general_chat(app, text):
             if archive:
                 if memory_store.scope(app) != key:
                     return _append_message(app, "warning", "项目已切换，旧回复已丢弃。")
-                db.save(key, thread, messages[-1]["content"], reply, client.base_url)
+                observations = [str(info.get("summary")) for info in results
+                                if isinstance(info, dict) and info.get("summary")]
+                observations.extend(f"已生成文件 {Path(path).name}" for path in created)
+                db.save(key, thread, messages[-1]["content"], reply, client.base_url,
+                        observations=observations)
                 _recent(app)
             if not archive:
                 app.general_history = [*history, messages[-1], {"role": "assistant", "content": reply}]
@@ -3426,7 +3430,7 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
     if not continuation and getattr(app.store, "path", None):
         db, project, thread = memory_store.current(app)
         history = db.context(project, thread, objective)
-        archived_turns = [(q["content"], a["content"]) for q,a in zip(history[::2], history[1::2])]
+        archived_turns = memory_store.pairs(history)
         if archived_turns and db.destination(project, thread) != client.base_url:
             if not messagebox.askyesno("确认项目历史发送范围",
                     f"{client.base_url} · {client.model}\n本轮将携带 {len(archived_turns)} 轮项目对话，可能含客户和金额。", parent=app):
