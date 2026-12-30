@@ -4,6 +4,10 @@
 
 ## 另一台电脑从这里开始
 
+**移动硬盘已有完整工作区。** 直接打开硬盘上的本仓库，在当前目录检查 Git 和测试环境，跳过克隆。先运行 `& .\.venv\Scripts\python.exe -V`，旧环境可能指向另一台电脑的 Python。若不可用，保留原目录，在目标电脑用 `py -m venv "$env:LOCALAPPDATA\Attesta-dev-venv"` 创建独立环境，后续将下文的 `$python` 设为 `"$env:LOCALAPPDATA\Attesta-dev-venv\Scripts\python.exe"`。若 Git 报所有者不同，核对硬盘目录后仅为该仓库设置临时信任，勿全局信任所有仓库。
+
+先做离线任务。仅在用户要启用应用内私有宪法时才走下方迁移流程。加密文件已随硬盘放在 `local-data/handoff/Attesta-v1.1.attesta-transfer`。迁移码由用户在原机查看并自行输入。不要读取同目录的私人对话原文。
+
 把下面这段交给能访问项目目录、编辑文件和运行命令的 DeepSeek 编程助手。普通聊天窗口只能协助分析。若还没有仓库，先在空目录的上级执行 `git clone --branch codex/project-ocr-audit https://github.com/wsy90237-cmd/DeepAduit.git Attesta`，打开 Attesta。
 
 > 先读根目录 AGENTS.md、docs/deepseek-next.md 和 README 的本机宪法说明。检查 Git 分支、工作区、远端和已有接力记录，保留本地修改。从第一个未验收的任务开始，直接写测试、复现、修复、复测并按项目规则提交推送。先做 A1，再做 A2–A4。用合成数据离线跑，缺少私有宪法或 API 时继续可验证的部分。每轮把结果和下一步写入本文件末尾。不要只回复方案，不要打包、发布或擅自调用外部服务。
@@ -90,3 +94,4 @@ git diff --check
 | 任务 | 基线 | 实际结果 | 下一步 |
 |---|---|---|---|
 | 交接 | 08b412e | 核对源码版本、两段讨论及原机测试摘要 | 检查换机环境，复现 A1 |
+| 移动硬盘接手 | 5eaaa55 | 已有离线迁移工具，原机 52 项相关测试通过。A1 尚未开始 | 直接复现 A1，无需等待激活 |
