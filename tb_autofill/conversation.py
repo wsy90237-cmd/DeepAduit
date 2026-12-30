@@ -72,6 +72,9 @@ def messages(text, history, key):
                    "简短也要保留关键限定条件。若是在讨论写作渠道本身，直接回答问题。只写对方需要看到的话，去掉替换说明和附言，按含标点的总字数检查长度。")
         if wechat(text, history):
             system += "微信用日常口吻。只问总额就省略过程和明细。"
+    if re.search(r"发给|发送给|发到|转给|发条|发出去|发给谁|发给项目", text):
+        system += ("\n这里没有发送或写入工具：只能给出可复制的拟稿，并说明尚未发送；"
+                   "不得声称已发给、已发送、已注明或已写入。")
     recent = [m["content"] for m in history if m["role"] == "user"][-4:]
     if any("审定" in q for q in [*recent, text]):
         system += AUDIT_RULE

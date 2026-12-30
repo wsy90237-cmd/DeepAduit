@@ -7,7 +7,7 @@ import socket
 import urllib.error
 import urllib.request
 
-from . import analysis, constitution, netdiag, skills
+from . import analysis, claims, constitution, netdiag, skills
 from .settings import DEFAULT_BASE_URL, MODELS, normalize_base_url, validate_key, valid_model, SettingsError
 
 DEFAULT_MODEL = MODELS[0]
@@ -526,12 +526,21 @@ class DeepSeekClient:
                 "model": self.model, "messages": messages, "stream": False,
                 "temperature": temperature, "max_tokens": 2048,
             }, *sections)
-            return self._reply_text(response)
+            reply, _issues = claims.reconcile(self._reply_text(response), ())
+            return reply
         with self._guided(messages, sections) as (messages, guidance):
-            guard = constitution.StreamGuard(guidance, on_delta or (lambda _: None))
+            if on_delta is None:
+                guard = constitution.StreamGuard(guidance, lambda _text: None)
+                reply = self._stream_chat(messages, temperature, guard.feed, cancel)
+                guard.finish()
+                reply, _issues = claims.reconcile(reply, ())
+                return reply
+            claim_guard = claims.StreamClaimGuard(on_delta, ())
+            guard = constitution.StreamGuard(guidance, claim_guard.feed)
             reply = self._stream_chat(messages, temperature, guard.feed, cancel)
             guard.finish()
-            return reply
+            claim_guard.finish()
+            return claim_guard.text.strip()
 
     @staticmethod
     def _reply_text(response):

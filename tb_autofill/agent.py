@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Callable, Iterable
 
-from . import agent_paths, brand, excel_source
+from . import agent_paths, brand, claims, excel_source
 from .ai import AIError
 
 MAX_OBSERVATION_CHARS = 12_000
@@ -359,6 +359,7 @@ class ToolSpec:
     result_scope: tuple = ()
     approval_details: Callable[["AgentContext", dict], tuple] | None = None
     default_path: Callable[["AgentContext", dict], str] | None = None
+    capabilities: tuple = ()
 
     def schema(self):
         return {"type": "function", "function": {
@@ -497,6 +498,8 @@ class AgentRuntime:
         self._auto_write = {}
         self._approved_path = ""
         self._failures = {}
+        self.receipts = []
+        self._completed = {}
         self._chat_turns = tuple(chat_turns) if archived else tuple(chat_turns)[-MAX_CHAT_TURNS:]
         self._message_limit = 12000 if archived else MAX_CHAT_MESSAGE_CHARS
         if context.scope_approver is None:
@@ -593,14 +596,32 @@ class AgentRuntime:
         self.emit("tool", summary or name, summary or name, {"tool": name, "args": _safe_args(arguments), "kind": spec.kind})
         self._audit("agent_tool_call", tool=name, args=_safe_args(arguments), kind=spec.kind)
 
+        args_key = (str(name), _json(arguments))
+        capabilities = tuple(spec.capabilities or ()) or claims.capabilities(name)
+        if spec.kind == "write" and args_key in self._completed:
+            cached = dict(self._completed[args_key])
+            cached["repeated"] = True
+            cached["summary"] = "本轮已完成相同操作，未重复执行。" + str(cached.get("summary") or "")
+            self.emit("tool_result", f"{name} 已完成", cached["summary"][:500],
+                      {"tool": name, "ok": True, "repeated": True})
+            self._audit("agent_tool_result", tool=name, ok=True,
+                        summary=cached["summary"][:500], repeated=True)
+            receipt = claims.receipt(name, True, cached["summary"], capabilities)
+            receipt["repeated"] = True
+            self.receipts.append(receipt)
+            return cached
         export_key = ""
         if spec.kind == "write":
             if name == "export_tb_copy" and self._artifact_ok("tb", "tb"):
                 pending = "" if self._artifact_ok("tb_pending", "tb_pending") else "待处理清单未保存。"
                 balance_note = self._tb_balance_note()
-                return {"ok": True, "summary": f"本次任务已生成 TB 副本，可在产物区打开。{balance_note}{pending}"}
+                value = {"ok": True, "summary": f"本次任务已生成 TB 副本，可在产物区打开。{balance_note}{pending}"}
+                self._record_receipt(name, spec, value)
+                return value
             if name == "export_workpaper" and self._artifact_ok("workpaper", arguments.get("index_no")):
-                return {"ok": True, "summary": "本次任务已生成该文件，可在产物区打开。"}
+                value = {"ok": True, "summary": "本次任务已生成该文件，可在产物区打开。"}
+                self._record_receipt(name, spec, value)
+                return value
             if name == "export_workpaper":
                 export_key = str(arguments.get("index_no") or "").strip()
             elif name == "export_tb_copy":
@@ -614,8 +635,10 @@ class AgentRuntime:
                           {"tool": name, "approved": False})
                 self._audit("agent_write_denied", tool=name, args=_safe_args(arguments),
                             note=decision.note)
-                return {"ok": False, "error": "用户拒绝写入，本次运行不再重试该工具",
-                        "cancelled": True}
+                denied = {"ok": False, "error": "用户拒绝写入，本次运行不再重试该工具",
+                          "cancelled": True}
+                self._record_receipt(name, spec, denied)
+                return denied
             self._approved_path = decision.path
             # 确认等待期间用户可能已点“停止”；批准后再次检查，避免停止后仍落盘。
             try:
@@ -652,6 +675,9 @@ class AgentRuntime:
             except (ScopeError, AgentCancelled) as exc:
                 result = {"ok": False, "error": str(exc), "scope_blocked": True}
         result.pop("_scope", None)
+        self._record_receipt(name, spec, result)
+        if result.get("ok") and spec.kind == "write":
+            self._completed[args_key] = dict(result)
         self.emit("tool_result", f"{name} {'完成' if result.get('ok') else '未完成'}",
                   str(result.get("summary") or result.get("error") or "")[:500],
                   {"tool": name, "ok": bool(result.get("ok"))})
@@ -660,6 +686,11 @@ class AgentRuntime:
         if result.get("cancelled") and spec.kind != "write":
             raise AgentCancelled(str(result.get("error") or "用户取消了本次运行。"))
         return result
+
+    def _record_receipt(self, name, spec, result):
+        capabilities = tuple(getattr(spec, "capabilities", ()) or ()) or claims.capabilities(name)
+        summary = str(result.get("summary") or result.get("error") or "")
+        self.receipts.append(claims.receipt(name, bool(result.get("ok")), summary, capabilities))
 
     def _approve_write(self, spec, arguments):
         if spec.name in self._auto_write:
@@ -784,6 +815,19 @@ class AgentRuntime:
                 "read_failed": "TB 副本已保存，但保存后无法回读平衡合计，请打开副本核验。"
                 }.get(self._tb_balance_status(), "TB 试算平衡尚未核验。")
 
+    def _supporting_receipts(self):
+        """工具回执之外，已记录且通过完整性核对的产物也能支持对应完成声明。"""
+        receipts = list(self.receipts)
+        for artifact in self.context.artifacts:
+            if not self._artifact_ok(artifact.get("kind"), artifact.get("target")):
+                continue
+            receipts.append({"tool": f"artifact:{artifact.get('kind', '')}", "ok": True,
+                             "capabilities": ("write",)})
+            if artifact.get("balance_status") == "balanced":
+                receipts.append({"tool": "artifact:balance", "ok": True,
+                                 "capabilities": ("verify",)})
+        return receipts
+
     def _completion_gaps(self):
         """由本地程序核对本次勾选的交付物，不采信模型自述的完成。"""
         missing = []
@@ -827,6 +871,14 @@ class AgentRuntime:
             # 防御性兜底：_completion_gaps 应已拦截；即使遗漏也不能把未核验报成完成。
             requested = "partial"
             summary = "部分完成：" + self._tb_balance_note()
+        summary, unsupported = claims.reconcile(summary, self._supporting_receipts())
+        if unsupported:
+            for issue in unsupported:
+                self.context.add_gap(f"未找到与“{issue['phrase']}”对应的成功结果。")
+            if requested == "done":
+                requested = "partial"
+                if not summary.startswith("部分完成："):
+                    summary = "部分完成：" + summary
         self.emit("answer", "Agent 完成" if requested == "done" else "Agent 暂停",
                   summary or "本次运行结束", {"status": requested})
         self._audit("agent_run_end", status=requested, artifacts=len(self.context.artifacts))
@@ -880,6 +932,7 @@ class AgentRuntime:
                 self._blocked_tools.update(continuation["blocked_tools"])
                 self._call_history = [tuple(item) for item in continuation["call_history"]]
                 self._failures = {(name, error): count for name, error, count in continuation["failures"]}
+                self.receipts = list(continuation.get("receipts") or ())
                 calls = list(continuation["calls"])
                 if continuation["kind"] != "budget":
                     elapsed, steps, tools, models = continuation["budget"]
@@ -967,6 +1020,7 @@ class AgentRuntime:
                      "events": [event.as_dict() for event in self.events],
                      "blocked_tools": sorted(self._blocked_tools), "call_history": self._call_history,
                      "failures": [[name, error, count] for (name, error), count in self._failures.items()],
+                     "receipts": list(self.receipts),
                      "budget": [time.monotonic() - budget.started_at, budget.steps, budget.tool_calls,
                                 budget.model_calls]}
             try:
