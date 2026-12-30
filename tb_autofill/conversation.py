@@ -65,6 +65,36 @@ def wechat(text, history):
     return False
 
 
+_AUDIT_TOPIC = re.compile(
+    r"审定|未审|已审|账面|期初|期末|底稿|科目|报表|试算|审计|调整|分录|凭证|余额|"
+    r"模板|函证|监盘|抽凭|抽查|TB(?![A-Za-z])|附注|货币资金|应收账款|应付账款|"
+    r"存货|固定资产|营业收入|管理费用", re.I)
+_TOPIC_SHIFT = re.compile(
+    r"衬衫|衬衣|针线|缝补|缝好|补衣服|烤红薯|红薯|科幻|小说|故事|童话|寓言|诗|笑话|"
+    r"段子|菜谱|做饭|吃什么|喝什么|晚饭|午饭|早餐|电影|电视剧|综艺|动漫|游戏|歌曲|歌词|天气|气温|星座|运势|旅游|"
+    r"景点|梦境|做梦|穿搭|衣服|鞋子|口红|护肤|猫|狗|宠物|恋爱|失恋|约会|婚礼|生日|"
+    r"礼物|减肥|健身|高考|作文|情书|育儿|孩子|爸爸|妈妈|父亲|母亲|钢琴|吉他|摄影|"
+    r"绘画|手工|毛衣|围巾|袜子|裙子|外套")
+
+
+def needs_audit_rule(text, history=()):
+    """当前这一轮仍然围绕审计事项时，才注入审定栏规则。
+
+    中间转到旧衬衫、科幻文案等话题时不主动带入专业规则；历史消息保持原话，
+    只有确实回到原表或延续审定讨论时才重新注入。
+    """
+    value = str(text or "")
+    if not value.strip():
+        return False
+    if _AUDIT_TOPIC.search(value):
+        return True
+    if _TOPIC_SHIFT.search(value):
+        return False
+    recent = [str(turn.get("content") or "") for turn in (history or ())
+              if isinstance(turn, dict) and turn.get("role") == "user"][-4:]
+    return any("审定" in turn for turn in recent)
+
+
 def messages(text, history, key):
     system = SYSTEM
     if drafting(text, history):
@@ -75,8 +105,7 @@ def messages(text, history, key):
     if re.search(r"发给|发送给|发到|转给|发条|发出去|发给谁|发给项目", text):
         system += ("\n这里没有发送或写入工具：只能给出可复制的拟稿，并说明尚未发送；"
                    "不得声称已发给、已发送、已注明或已写入。")
-    recent = [m["content"] for m in history if m["role"] == "user"][-4:]
-    if any("审定" in q for q in [*recent, text]):
+    if needs_audit_rule(text, history):
         system += AUDIT_RULE
     return [{"role": "system", "content": system}, *history,
             {"role": "user", "content": agent.clean_chat_text(text, key)}]

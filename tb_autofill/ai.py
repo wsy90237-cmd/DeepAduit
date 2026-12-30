@@ -512,12 +512,12 @@ class DeepSeekClient:
 
 
     def general_chat(self, messages, *, on_delta=None, cancel=None):
-        from .conversation import drafting, imaginative
+        from .conversation import drafting, imaginative, needs_audit_rule
         question = messages[-1]["content"]
         writing = drafting(question, messages[:-1])
         temperature = 0.2 if writing else 0.55
         sections = ["writing" if writing else "chat"]
-        if audit_scope(question) == "audit":
+        if audit_scope(question) == "audit" or needs_audit_rule(question, messages[:-1]):
             sections.append("audit")
         elif not writing and imaginative(question):
             sections = ["imagination"]
