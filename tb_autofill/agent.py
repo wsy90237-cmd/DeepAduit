@@ -871,7 +871,8 @@ class AgentRuntime:
             # 防御性兜底：_completion_gaps 应已拦截；即使遗漏也不能把未核验报成完成。
             requested = "partial"
             summary = "部分完成：" + self._tb_balance_note()
-        summary, unsupported = claims.reconcile(summary, self._supporting_receipts())
+        supporting = self._supporting_receipts()
+        summary, unsupported = claims.reconcile(summary, supporting) if supporting else (summary, [])
         if unsupported:
             for issue in unsupported:
                 self.context.add_gap(f"未找到与“{issue['phrase']}”对应的成功结果。")

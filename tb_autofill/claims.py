@@ -97,6 +97,28 @@ def _mentions(text, verb):
     return bool(verb and (verb in text or root in text))
 
 
+_TOOL_WORDS = (
+    (r"export|导出", ("导出", "写入", "生成")),
+    (r"write|save|写入|保存", ("写入", "保存")),
+    (r"generate|create|生成|创建", ("生成", "创建")),
+    (r"edit|update|modify|修改|更新", ("修改", "更新")),
+    (r"delete|remove|删除", ("删除",)),
+    (r"copy|organize|复制|整理", ("复制",)),
+    (r"annotate|mark|注明|标注", ("注明",)),
+    (r"verify|check|validate|review|核验|核对|检查", ("核验", "核对", "检查")),
+    (r"send|mail|notify|发给|发送", ("发送", "发给")),
+)
+
+
+def _tool_words(tool):
+    name = str(tool or "").casefold()
+    words = []
+    for pattern, labels in _TOOL_WORDS:
+        if re.search(pattern, name):
+            words.extend(labels)
+    return " ".join(dict.fromkeys(words))
+
+
 class _Evidence:
     """按类别和具体动作核对回执，避免“生成成功”替“写入失败”背书。"""
 
@@ -105,8 +127,9 @@ class _Evidence:
         for item in receipts or ():
             if not isinstance(item, dict):
                 continue
-            cats = tuple(item.get("capabilities") or capabilities(item.get("tool", "")))
-            text = f"{item.get('tool', '')} {item.get('summary', '')}"
+            tool = item.get("tool", "")
+            cats = tuple(item.get("capabilities") or capabilities(tool))
+            text = f"{tool} {_tool_words(tool)} {item.get('summary', '')}"
             record = (cats, text)
             (self.passed if item.get("ok") else self.failed).append(record)
         self.passed_cats = {cat for cats, _ in self.passed for cat in cats}
