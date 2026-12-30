@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from . import APP_NAME
+
 import json
 import os
 import socket
@@ -123,7 +125,7 @@ def _winhttp_pac(url):
         if config.lpszAutoConfigUrl:
             options.dwFlags |= 0x2  # WINHTTP_AUTOPROXY_CONFIG_URL
             options.lpszAutoConfigUrl = config.lpszAutoConfigUrl
-        session = winhttp.WinHttpOpen("Attesta-Diagnose", 1, None, None, 0)
+        session = winhttp.WinHttpOpen(f"{APP_NAME}-Diagnose", 1, None, None, 0)
         if not session:
             return None, "WinHTTP 初始化失败"
         try:
@@ -287,7 +289,7 @@ def diagnose(base_url="https://api.deepseek.com", key="", *, full=True):
     return findings
 
 
-def format_report(findings, *, title="Attesta 模型连接诊断"):
+def format_report(findings, *, title=f"{APP_NAME} 模型连接诊断"):
     ok = all(item.ok for item in findings)
     head = f"{title}\n运行时间：{datetime.now():%Y-%m-%d %H:%M:%S}\n结论：{'链路正常' if ok else '存在异常，见下方标注'}"
     return "\n".join([head, "-" * 46, *[item.line() for item in findings]])

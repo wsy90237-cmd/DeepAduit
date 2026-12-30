@@ -40,7 +40,7 @@ def build_arguments(compiler, jobs):
         options.append("--msvc=latest")
     elif compiler == "zig":
         options.append("--zig")
-    icon = ROOT / "packaging" / "attesta.ico"
+    icon = ROOT / "packaging" / brand.WINDOWS_ICON
     if icon.is_file():
         options.append(f"--windows-icon-from-ico={icon}")
     return options + [str(ROOT / "launch.py")]

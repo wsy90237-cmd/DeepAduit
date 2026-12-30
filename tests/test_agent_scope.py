@@ -477,7 +477,7 @@ class OutputLocationTests(unittest.TestCase):
         context = self._context()
         paper = SimpleNamespace(index_no="1-010", name="货币资金")
         path = agent_tools._default_workpaper_path(context, paper)
-        self.assertEqual(path.parent, self.home / "Attesta输出" / "合成企业 - 2026-12")
+        self.assertEqual(path.parent, self.home / "Jano输出" / "合成企业 - 2026-12")
         self.assertEqual(path.name, "1-010 货币资金-底稿.xlsx")
 
     def test_unwritable_output_dir_falls_back_to_documents(self):

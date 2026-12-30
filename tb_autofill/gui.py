@@ -997,9 +997,38 @@ class HoverTip:
             self.window = None
 
 
+def _startup_art(root):
+    """Show the approved landscape on the same Tk interpreter as the main window."""
+    from PIL import Image, ImageTk
+    width, height = theme.work_area(root)
+    with Image.open(brand.SPLASH) as art:
+        art.thumbnail((min(theme.px(root, 740), int(width * .86)), int(height * .76)), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(art, master=root)
+    root.withdraw()
+    panel = tk.Toplevel(root)
+    panel.overrideredirect(True)
+    panel.geometry(f"+{(width-photo.width())//2}+{(height-photo.height())//2}")
+    panel.art = photo
+    tk.Label(panel, image=photo, bd=0, highlightthickness=0).pack()
+    panel.update_idletasks()
+    return panel
+
+
+def _reveal(root, panel):
+    if panel.winfo_exists():
+        root.deiconify()
+        panel.destroy()
+
+
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self, *, splash=False):
         super().__init__()
+        panel = None
+        if splash:
+            try:
+                panel = _startup_art(self)
+            except (ImportError, OSError, tk.TclError):
+                self.deiconify()
         self.title(brand.WINDOW_TITLE)
         self.brand_small = tk.PhotoImage(master=self, file=str(brand.icon(32)))
         self.brand_mark = tk.PhotoImage(master=self, file=str(brand.icon(48)))
@@ -1052,6 +1081,10 @@ class App(tk.Tk):
         self.after(80, self._pump)
         self._sync_ai_state()
         self.bind("<Map>", self._enable_drop, add="+")
+        if panel is not None:
+            panel.bind("<Button-1>", lambda _: _reveal(self, panel))
+            panel.bind("<Escape>", lambda _: _reveal(self, panel))
+            self.after(1250, _reveal, self, panel)
 
     def _enable_drop(self, event):
         if event.widget is self and not hasattr(self, "_drop_proc"):
@@ -2652,7 +2685,7 @@ def main():
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
-    App().mainloop()
+    App(splash=True).mainloop()
 
 
 if __name__ == "__main__":

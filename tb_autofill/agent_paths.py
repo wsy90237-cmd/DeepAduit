@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 import stat
 
+from . import brand
+
 _ROOT = r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|\\\\)"
 _PATH = re.compile(
     rf'"(?P<quoted>{_ROOT}[^"\r\n]+)"|“(?P<cn>{_ROOT}[^”\r\n]+)”|'
@@ -46,7 +48,8 @@ def template_candidates(path):
     candidates = []
     for item in path.iterdir():
         if (item.suffix.lower() not in _WORKBOOKS or item.name.startswith(("~$", "."))
-                or "-Attesta副本" in item.stem or item.is_symlink() or not item.is_file()):
+                or any(f"-{name}副本" in item.stem for name in (brand.APP_NAME, brand.LEGACY_NAME))
+                or item.is_symlink() or not item.is_file()):
             continue
         candidates.append(item)
     if not candidates:

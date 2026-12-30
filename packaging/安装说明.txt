@@ -1,7 +1,7 @@
-Attesta  v{VERSION}
+Jano  v{VERSION}
 ================================
 
-双击 Attesta.exe 运行，无需安装 Python。
+双击 Jano.exe 运行，无需安装 Python。
 需要 Windows 10/11 x64。TB 另存与重算需要本机安装 Microsoft Excel。
 试用包未签名。若 Windows 应用程序控制策略拦截，请联系管理员核验发布页和校验值。
 

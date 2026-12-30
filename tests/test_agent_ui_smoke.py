@@ -623,7 +623,7 @@ class AgentUiSmokeTests(unittest.TestCase):
         with patch.object(agent_ui, "start") as start:
             app.agent_start_btn.invoke()
         start.assert_not_called()
-        self.assertIn("我是 Attesta，陪你解决问题、探索新想法的 AI 伙伴。", app.agent_chat.get("1.0", "end"))
+        self.assertIn("我是 Jano，陪你解决问题、探索新想法的 AI 伙伴。", app.agent_chat.get("1.0", "end"))
 
     def test_question_has_one_reply_area_and_wraps_long_options(self):
         self.stack.enter_context(patch.dict(os.environ, {

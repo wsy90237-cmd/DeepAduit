@@ -1,4 +1,4 @@
-"""Attesta workspace pages.
+"""Desktop workspace pages.
 
 One rule for every page: show the state, the next action, and the result.
 No slogans, no duplicated headings, no explanatory paragraphs; amounts stay local.
@@ -214,7 +214,7 @@ def build_shell(app):
     brand_row.pack(fill="x", padx=theme.px(app, 16), pady=(22, 24))
     tk.Label(brand_row, image=app.brand_small, bg=NAV, bd=0).pack(side="left")
     tk.Label(brand_row, text=APP_NAME, bg=NAV, fg=theme.INK,
-             font=(theme.FAMILY["latin"], 16, "bold")).pack(side="left", padx=(9, 0))
+             font=("Georgia", 19, "bold")).pack(side="left", padx=(9, 0))
 
     def new_dialog():
         from . import agent_ui

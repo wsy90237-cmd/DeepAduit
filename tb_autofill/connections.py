@@ -322,7 +322,7 @@ class DiagnosticsDialog(tk.Toplevel):
         def work():
             try:
                 findings = netdiag.diagnose(self.endpoint, self.key)
-                text = netdiag.format_report(findings, title=f"Attesta 模型连接诊断 · {self.endpoint}")
+                text = netdiag.format_report(findings, title=f"{APP_NAME} 模型连接诊断 · {self.endpoint}")
             except Exception as exc:              # 诊断本身失败也要给出可读结论
                 text = f"诊断未能完成：{exc}"
             self.queue.put(text)

@@ -283,7 +283,9 @@ def build(app):
                                  lmargin1=reply, lmargin2=reply, spacing3=theme.px(app, 8))
     app.agent_chat.tag_configure("gap", font=(theme.FAMILY["body"], 4))
     app.agent_chat.tag_configure("delivery", lmargin1=reply, spacing1=theme.px(app, 6))
-    app.agent_avatar_photo = _avatar_photo(app)
+    app.agent_faces = {name: _avatar_photo(app, name) for name in brand.EXPRESSIONS}
+    app.agent_avatar_photo = app.agent_faces["curious"]
+    app.welcome_mark = _avatar_photo(app, "sleep" if datetime.now().hour < 5 else "curious", 56)
     app.agent_avatar_canvas = None
     app.agent_turn_avatar = None
     app.agent_scroll_idle = None
@@ -323,7 +325,7 @@ def build(app):
 
     app.agent_welcome = tk.Frame(app.agent_chat, bg=BG)
     app.agent_greeting = tk.Label(app.agent_welcome, text="今天想聊点什么？", fg=TX, bg=BG,
-                                  image=app.agent_avatar_photo or "", compound="left", padx=theme.px(app, 10),
+                                  image=app.welcome_mark or "", compound="left", padx=theme.px(app, 10),
                                   font=theme.font(25, family="display"))
     app.agent_greeting.pack()
     app.agent_intro = _label(app.agent_welcome, "直接聊聊，选择办公目录，或者拖入科目余额表开始核对。", bg=BG, size=10)
@@ -900,12 +902,13 @@ def _reexport_done(app, context, outcomes, audit_errors=()):
 _CLOSING = "，。、；：？！）】》」』”’,.;:?!)]}%"
 
 
-def _avatar_photo(app):
+def _avatar_photo(app, state="curious", pixels=28):
     """小尺寸的品牌图标，用于回复左侧的头像。"""
     try:
         from PIL import Image, ImageTk
-        source = Image.open(brand.icon(256)).convert("RGBA")
-        size = theme.px(app, 22)
+        with Image.open(brand.expression(state)) as original:
+            source = original.convert("RGBA")
+        size = theme.px(app, pixels)
         return ImageTk.PhotoImage(source.resize((size, size), Image.LANCZOS), master=app)
     except (ImportError, OSError, ValueError, tk.TclError):
         return None
@@ -917,8 +920,18 @@ def _avatar_canvas(app):
         return None
     size = theme.px(app, 36)
     canvas = tk.Canvas(app.agent_chat, width=size, height=size, bg=BG, highlightthickness=0, bd=0)
-    canvas.create_image(size // 2, size // 2, image=photo)
+    working = getattr(app, "agent_running", False) or getattr(app, "general_stream", None)
+    if working:
+        photo = app.agent_faces["focus"] or photo
+    canvas.create_image(size // 2, size // 2, image=photo, tags="face")
     return canvas
+
+
+def _expression(app, state):
+    canvas = getattr(app, "agent_turn_avatar", None)
+    photo = getattr(app, "agent_faces", {}).get(state)
+    if canvas is not None and photo and canvas.winfo_exists():
+        canvas.itemconfigure("face", image=photo)
 
 
 def _spin_avatar(app, canvas, dot, angle):
@@ -1178,6 +1191,8 @@ def _finish_general_stream(app, session, text, status):
             _insert_prose(app, session["shown"].strip(), "agent")
             chat.insert("end", "已停止\n" if status == "stopped" else "已中断\n", "sys")
         chat.configure(state="disabled")
+    if visible:
+        _expression(app, "listen" if status == "ok" else "surprise")
     if status == "ok" and not visible:
         _append_message(app, "agent", text)
     elif status == "stopped" and not visible:
@@ -1231,6 +1246,7 @@ def _show_result_card(app, info):
 def _show_delivery(app, count, *, folder=None, details=(), files=()):
     if not count:
         return
+    _expression(app, "happy")
     chat = app.agent_chat
     follow = chat.yview()[1] == 1 or (folder and getattr(app, "follow_trial", False))
 
@@ -1673,7 +1689,7 @@ def _social_reply(app, text):
         return ""
     if re.fullmatch(r"(?:请问\s*)?你(?:是\s*(?:谁|什么)|叫什么)(?:[呀啊呢吗])?", phrase):
         return f"我是 **{brand.AGENT_NAME}**，陪你解决问题、探索新想法的 AI 伙伴。"
-    if re.fullmatch(r"你好[呀啊哇]?|您好|你好呀\s*attesta|嗨|哈[喽啰]|hi|hello|早上好|下午好|晚上好", phrase):
+    if re.fullmatch(rf"你好[呀啊哇]?|您好|你好呀?\s*(?:{brand.APP_NAME.casefold()}|{brand.CHINESE_NAME}|{brand.LEGACY_NAME.casefold()})|嗨|哈[喽啰]|hi|hello|早上好|下午好|晚上好", phrase):
         if getattr(app, "busy", False) or app.agent_running or getattr(app, "agent_prompt_active", None):
             return "我在呢。" + _status_reply(app)
         return "你好！"
@@ -3749,6 +3765,7 @@ def _finish(app, runtime, result, context, config, run_id, audit_errors=(), *, c
         app.agent_state_var.set("来源已变化")
         _append_message(app, "warning", "来源已变化，请重新发送任务。")
         return
+    _expression(app, "happy" if result.status == "done" else "surprise")
     app.agent_result = result
     _set_run_record(app, record)
     _show_artifacts(app, context)

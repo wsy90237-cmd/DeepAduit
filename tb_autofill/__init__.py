@@ -1,7 +1,7 @@
 """鼎信诺或企业 Excel → 用户模板填列与复核。"""
 
 __version__ = "0.10.2"
-APP_NAME = "Attesta"
+from .brand import APP_NAME
 
 # 业务模块单一清单：原生编译门槛与离线自检都从这里取，避免两处清单漂移。
 PRODUCT_MODULES = (

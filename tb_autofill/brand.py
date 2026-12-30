@@ -1,19 +1,26 @@
 """Brand constants and icon paths.
 
-The icon files are derived from the Attesta mark supplied by the project owner.
+Artwork uses the selected stargazing speech bubble.
 Keep every user-visible brand reference here so a future rename touches one place.
 """
 
 from pathlib import Path
 
-from . import APP_NAME, __version__
+from . import __version__
+
+APP_NAME = "Jano"
+CHINESE_NAME = "亚诺"
+LEGACY_NAME = "Attesta"
 
 ASSETS = Path(__file__).with_name("assets")
+SPLASH = ASSETS / "jano-splash.png"
+WINDOWS_ICON = "jano.ico"
+EXPRESSIONS = ("curious", "listen", "focus", "happy", "surprise", "sleep")
 ICON_SIZES = (32, 48, 256)
 EXECUTABLE = f"{APP_NAME}.exe"
 WINDOW_TITLE = APP_NAME
 AGENT_NAME = APP_NAME
-PACKAGE_FILES = ("launch.py", "启动Attesta.cmd", "Attesta-trial.cmd", "requirements.txt")
+PACKAGE_FILES = ("launch.py", f"启动{APP_NAME}.cmd", f"{APP_NAME}-trial.cmd", "requirements.txt")
 
 # 文件属性与界面页脚共用同一处来源：PE 资源里的公司、版权、产品名都从这里取，
 # 避免打包脚本各写一份、Windows 属性页出现空白。
@@ -28,7 +35,13 @@ FOOTER_TEXT = f"{APP_NAME}  v{__version__} · {COPYRIGHT}"
 def icon(size: int) -> Path:
     if size not in ICON_SIZES:
         raise ValueError(f"未定义的图标尺寸：{size}")
-    return ASSETS / f"attesta-{size}.png"
+    return ASSETS / f"jano-{size}.png"
+
+
+def expression(name):
+    if name not in EXPRESSIONS:
+        raise ValueError(name)
+    return ASSETS / f"jano-{name}.png"
 
 
 def version_numbers():

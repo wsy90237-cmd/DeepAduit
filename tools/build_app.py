@@ -47,7 +47,7 @@ def build_arguments(clean=True):
     # 不显式收集会在自检时报 ModuleNotFoundError。
     args += [f"--hidden-import=tb_autofill.{name}" for name in PRODUCT_MODULES]
     args.append("--collect-submodules=tb_autofill")
-    icon = ROOT / "packaging" / "attesta.ico"
+    icon = ROOT / "packaging" / brand.WINDOWS_ICON
     if icon.is_file():
         args.append(f"--icon={icon}")
     # 没有版本资源，Windows 属性页的产品名称 / 版本 / 版权都是空白。

@@ -107,7 +107,7 @@ class ReleaseGateTests(unittest.TestCase):
     def test_source_change_during_compilation_refuses_manifest(self):
         root = Path(self.folder.name)
         (root / 'dist').mkdir()
-        (root / 'dist/Attesta.exe').write_bytes(self.pe)
+        (root / 'dist/Jano.exe').write_bytes(self.pe)
         result = {'native_modules': dict.fromkeys(NATIVE_MODULES, True), 'checks': []}
         with patch.object(build_release, 'ROOT', root), \
                 patch.object(build_release.sys, 'argv', ['build_release.py']), \

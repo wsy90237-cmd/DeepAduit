@@ -26,7 +26,7 @@ def main():
             LOG.write_text(detail, encoding="utf-8")
             message += f"\n诊断日志：{LOG}"
         except OSError:
-            message += "\n无法保存日志，请运行 Attesta-trial.cmd 查看错误。"
+            message += f"\n无法保存日志，请运行 {APP_NAME}-trial.cmd 查看错误。"
         if sys.stderr is not None:
             print(detail, file=sys.stderr)
         else:

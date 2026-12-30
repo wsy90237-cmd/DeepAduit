@@ -280,7 +280,7 @@ def _can_write(directory):
 
 
 def fallback_output_dir(context):
-    """兜底目录：用户主目录下的 Attesta输出/<主体 期间>。
+    """兜底目录：用户主目录下的 品牌输出目录/<主体 期间>。
 
     不用「我的文档」「桌面」：Windows「受控文件夹访问」默认保护这些位置，会拒绝本程序写入。
     """
@@ -352,7 +352,7 @@ def _relocation_note(requested, saved):
 def _default_tb_path(context):
     template = Path(context.template_path) if context.template_path else Path("TB.xlsx")
     return _unique(_output_dir(context, template.parent if context.template_path else None),
-                   f"{template.stem}-Attesta副本", template.suffix or ".xlsx")
+                   f"{template.stem}-{brand.APP_NAME}副本", template.suffix or ".xlsx")
 
 
 def _tb_approval_details(context, arguments):
