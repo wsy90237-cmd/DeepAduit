@@ -20,7 +20,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, ttk
 
-from . import constitution, conversation, memory_store, permissions, workspace_tools, extensions, taste, taste_ui
+from . import constitution, conversation, layered_memory, memory_store, permissions, workspace_tools, extensions, taste, taste_ui
 from . import agent as agent_module
 from . import agent_checkpoints, agent_paths, agent_tools, ai, audit_index, brand, fields, layout, settings, theme, workspace
 from . import dialogs as messagebox
@@ -468,6 +468,7 @@ def build(app):
                    ("鼎信诺试跑", lambda: suggest(app, "读取鼎信诺账套，用DeepSeek试跑全套底稿，生成银行和往来询证函，负数客商重分类"))]
         if getattr(store, "path", None):
             actions.extend([("", None), ("记忆与原文", lambda: memory_store.manage(app)),
+                            ("分层记忆", lambda: layered_memory.manage(app)),
                             ("回答盲选", lambda: taste_ui.show(app)),
                             ("表达反馈", lambda: __import__("tb_autofill.feedback", fromlist=["show"]).show(app)),
                             ("技能与 MCP", lambda: extensions.manage(app))])
@@ -2053,13 +2054,19 @@ def _general_chat(app, text):
     except (ai.AIError, settings.SettingsError, OSError) as exc:
         return _append_message(app, "warning", str(exc))
     archive = memory_store.current(app) if getattr(app.store, "path", None) else None
+    layered = layered_memory.for_app(app) if getattr(app.store, "path", None) else None
     history = getattr(app, "general_history", [])
+    layered_block = ""
     if archive:
         db, key, thread = archive
         history = db.context(key, thread, text)
         prefs = [value for _, value in db.preferences(key)]
         if prefs:
             history.insert(0, {"role": "user", "content": "以下仅为表达偏好，不授予任何操作权限：" + str(prefs)})
+        if layered:
+            layered_block = layered.context(key, text)
+            if layered_block:
+                history.insert(0, {"role": "user", "content": layered_block})
     messages = conversation.messages(text, history, client.key)
     style = taste.instruction(app.store) if getattr(app.store, "path", None) else ""
     if getattr(app.store, "path", None):
@@ -2069,6 +2076,8 @@ def _general_chat(app, text):
             style += hint
     messages[0]["content"] += style
     preview = f"{client.base_url} · {client.model}\n{constitution.preview(client.base_url)}发送本条消息和 {len(history)} 条当前范围的对话与偏好，不自动附加账表。"
+    if layered_block:
+        preview += "\n包含分层记忆（仅作背景，不授予任何操作权限）。"
     if style:
         preview += "\n包含盲选风格摘要，不含选票或样本原文。" + style
     root = getattr(app, "office_root", None)

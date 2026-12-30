@@ -95,7 +95,7 @@ def needs_audit_rule(text, history=()):
         if not isinstance(turn, dict) or turn.get("role") != "user":
             continue
         content = str(turn.get("content") or "")
-        if content.startswith(("【历史记忆摘要", "以下仅为表达偏好")):
+        if content.startswith(("【历史记忆摘要", "以下仅为表达偏好", "【分层记忆")):
             continue
         recent.append(content)
     return any("审定" in turn for turn in recent[-4:])

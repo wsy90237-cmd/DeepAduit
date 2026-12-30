@@ -213,7 +213,7 @@ def pairs(history):
     """从带摘要的历史消息中取出原始问答对，摘要与偏好提示不计入轮次。"""
     raw = [item for item in history
            if not (item.get("role") == "user" and str(item.get("content") or "").startswith(
-               (DIGEST_PREFIX, "以下仅为表达偏好")))]
+               (DIGEST_PREFIX, "以下仅为表达偏好", "【分层记忆")))]
     return [(first.get("content", ""), second.get("content", ""))
             for first, second in zip(raw[::2], raw[1::2])
             if first.get("role") == "user" and second.get("role") == "assistant"]
