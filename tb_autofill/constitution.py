@@ -28,17 +28,24 @@ def preview(endpoint):
     return "含本机宪法 v1.1 任务摘要。" if key_path().is_file() else "未配置本机宪法，使用基础规则。"
 
 
+def _read_key():
+    import win32crypt
+    return win32crypt.CryptUnprotectData(key_path().read_bytes(), None, None, None, 1)[1]
+
+
+def _verified_document(key):
+    signed = base64.b64decode(json.loads(PACKAGE.read_bytes()), validate=True)
+    blob = signed[64:]
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(PUBLIC)).verify(signed[:64], blob)
+    return json.loads(AESGCM(key).decrypt(blob[:12], blob[12:], b"constitution-v1"))
+
+
 def load():
     path = key_path()
     if not path.is_file():
         return None
     try:
-        import win32crypt
-        signed = base64.b64decode(json.loads(PACKAGE.read_bytes()), validate=True)
-        blob = signed[64:]
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(PUBLIC)).verify(signed[:64], blob)
-        key = win32crypt.CryptUnprotectData(path.read_bytes(), None, None, None, 1)[1]
-        return json.loads(AESGCM(key).decrypt(blob[:12], blob[12:], b"constitution-v1"))
+        return _verified_document(_read_key())
     except Exception:
         raise ConstitutionError("本机宪法验签或解密失败，已停止本次模型请求。") from None
 

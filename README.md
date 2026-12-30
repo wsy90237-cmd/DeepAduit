@@ -8,6 +8,19 @@ Windows 源码版在发出请求前，按场景选择共同使命与聊天、代
 
 受保护资源位于 `tb_autofill/assets/constitution.json`。先以代码固定的 Ed25519 公钥验签，再用当前用户 DPAPI 解封本机 AES-256-GCM 密钥。存在密钥但验证失败时停止本次请求。新设备、其他 Windows 账号或缺失密钥时，使用基础规则。Git 同步和复制安装目录不会迁移授权。输出检查阻止连续 32 字的摘要原文回显，无法防范改写、编码、内存读取或替换程序。授权和金额校验仍由本地工具负责。
 
+### 换机沿用同一版宪法
+
+在两台可信的 Windows 电脑上使用相同公钥与已签名资源，在项目根目录运行以下命令。使用已安装 requirements.txt 的 Python，需支持 Tk。全程离线，原机不失效。
+
+1. 原机运行 `python -m tools.constitution_transfer export "$HOME\policy.attesta-transfer"`，指定尚不存在的文件。
+2. 原机运行 `python -m tools.constitution_transfer show "$HOME\policy.attesta-transfer"`，查看该文件对应的随机迁移码。重复查看需原账户和该文件。先确认能查看再拆卸移动盘。
+3. 只把 .attesta-transfer 文件复制到目标机。目标机运行 `python -m tools.constitution_transfer import`，选择文件，在弹窗输入迁移码。成功后重启应用。再次导入相同密钥无副作用，已有其他密钥时不会覆盖。
+4. 用下方 load 检查确认返回 True。迁移仅启用本机宪法，模型 API 凭据需单独配置。失败先核对两机源码版本、文件和迁移码，不要为换机重新签发宪法。
+
+迁移文件只封装本版内容密钥，使用随机 128 位迁移码作为 AES-GCM 密钥。原机按文件摘要保存由当前账户 DPAPI 保护的迁移码。导入前核验密文和原签名，再以目标账户 DPAPI 保存。文件和迁移码同时泄露会暴露该版宪法，可被重复导入，无法远程撤销。请分开保管，不发到聊天、仓库或日志。完成后可删除两机的迁移文件。
+
+### 维护者换版
+
 维护者在可信环境中从标准输入向 `python tools/seal_constitution.py` 提供 UTF-8 JSON，七个非空字符串字段为 book、core、chat、imagination、writing、audit、tools。仅在批准换版时运行。每次生成新的签名密钥对与内容密钥，替换密文后将输出的公钥更新到 `tb_autofill/constitution.py` 的 PUBLIC，再重启进程。签名私钥不落盘。密钥文件位于 `%LOCALAPPDATA%/ZSZH-TB/constitution/<公钥>.dpapi`。切勿提交明文和密钥。更新前应保留受控的独立备份，丢失用户密钥时仅凭仓库无法还原正文。未提供跨设备自动发放密钥的服务。
 
 用 `python -m unittest discover -s tests -p test_constitution.py` 运行合成数据测试。用 `python -c "from tb_autofill.constitution import load; print(bool(load()))"` 检查当前账号能否读取本机版本，不打印正文。

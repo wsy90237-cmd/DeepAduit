@@ -24,6 +24,8 @@ connections.json
 *.dll
 *.pyd
 *.head.dpapi
+*.dpapi
+*.attesta-transfer
 *.jsonl.lock
 *.jsonl
 *.build/

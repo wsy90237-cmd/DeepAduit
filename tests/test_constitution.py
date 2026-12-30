@@ -101,6 +101,52 @@ class PolicyTests(unittest.TestCase):
 
 class SealTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI")
+    def test_account_transfer(self):
+        import win32crypt
+        from tools import constitution_transfer as transfer
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        signer = Ed25519PrivateKey.generate()
+        key = AESGCM.generate_key(256)
+        nonce = bytes(12)
+        blob = nonce + AESGCM(key).encrypt(nonce, json.dumps(DOC).encode(), b"constitution-v1")
+        package = folder / "signed.json"
+        package.write_text(json.dumps(base64.b64encode(signer.sign(blob) + blob).decode()))
+        self.enterContext(patch.object(policy, "PUBLIC", signer.public_key().public_bytes_raw().hex()))
+        self.enterContext(patch.object(policy, "PACKAGE", package))
+        source, target, file = folder / "source", folder / "new/key", folder / "transfer"
+        source.write_bytes(win32crypt.CryptProtectData(key, "test", None, None, None, 1))
+        with patch.object(policy, "key_path", return_value=source):
+            transfer.export_file(file)
+            code = transfer.read_code(file)
+            with self.assertRaises(FileExistsError):
+                transfer.export_file(file)
+            self.assertEqual(policy.load(), DOC)
+        data = file.read_bytes()
+        self.assertNotIn(key, data)
+        self.assertNotIn(bytes.fromhex(code.replace("-", "")), data)
+        self.enterContext(patch.object(policy, "key_path", return_value=target))
+        from cryptography.exceptions import InvalidTag
+        with self.assertRaises(InvalidTag):
+            transfer.import_file(file, "00" * 16)
+        file.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with self.assertRaises(InvalidTag):
+            transfer.import_file(file, code)
+        file.write_bytes(data)
+        with patch.object(policy, "PUBLIC", "00" * 32), self.assertRaises(ValueError):
+            transfer.import_file(file, code)
+        self.assertFalse(target.exists())
+        transfer.import_file(file, code)
+        self.assertEqual(policy.load(), DOC)
+        before = target.read_bytes()
+        transfer.import_file(file, code)
+        self.assertEqual(target.read_bytes(), before)
+        existing = win32crypt.CryptProtectData(bytes(32), "test", None, None, None, 1)
+        target.write_bytes(existing)
+        with self.assertRaises(FileExistsError):
+            transfer.import_file(file, code)
+        self.assertEqual(target.read_bytes(), existing)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI")
     def test_signed_package_and_wrong_key(self):
         import win32crypt
         signer = Ed25519PrivateKey.generate()
