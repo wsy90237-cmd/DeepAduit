@@ -7,7 +7,7 @@ import socket
 import urllib.error
 import urllib.request
 
-from . import analysis, claims, constitution, netdiag, skills
+from . import analysis, claims, constitution, netdiag, output_contract, skills
 from .settings import DEFAULT_BASE_URL, MODELS, normalize_base_url, validate_key, valid_model, SettingsError
 
 DEFAULT_MODEL = MODELS[0]
@@ -521,20 +521,34 @@ class DeepSeekClient:
             sections.append("audit")
         elif not writing and imaginative(question):
             sections = ["imagination"]
+        contract = output_contract.for_question(question)
+
+        def finish_reply(value):
+            value, _issues = claims.reconcile(value, ())
+            return output_contract.enforce(value, contract) if contract else value
+
         if on_delta is None and cancel is None:
             response = self._guided_request({
                 "model": self.model, "messages": messages, "stream": False,
                 "temperature": temperature, "max_tokens": 2048,
             }, *sections)
-            reply, _issues = claims.reconcile(self._reply_text(response), ())
-            return reply
+            return finish_reply(self._reply_text(response))
         with self._guided(messages, sections) as (messages, guidance):
             if on_delta is None:
                 guard = constitution.StreamGuard(guidance, lambda _text: None)
                 reply = self._stream_chat(messages, temperature, guard.feed, cancel)
                 guard.finish()
-                reply, _issues = claims.reconcile(reply, ())
-                return reply
+                return finish_reply(reply)
+            if contract:
+                # 限字单标题：完整收齐后再一次性显示，不把废稿或自我纠错闪给用户。
+                chunks = []
+                guard = constitution.StreamGuard(guidance, chunks.append)
+                self._stream_chat(messages, temperature, guard.feed, cancel)
+                guard.finish()
+                safe = finish_reply("".join(chunks))
+                if safe:
+                    on_delta(safe)
+                return safe
             claim_guard = claims.StreamClaimGuard(on_delta, ())
             guard = constitution.StreamGuard(guidance, claim_guard.feed)
             reply = self._stream_chat(messages, temperature, guard.feed, cancel)
