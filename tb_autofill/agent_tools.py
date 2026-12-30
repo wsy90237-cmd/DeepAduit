@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 from tempfile import gettempdir
 
-from . import ai, audit_index, brand, dxn, dxn_paper, fields, matching, paper_pack, papers, skills, workbook
+from . import ai, audit_index, brand, dxn, dxn_paper, fields, matching, paper_pack, papers, research, skills, workbook
 from .agent import AgentError, ToolRegistry, ToolSpec
 from .models import can_write, ledger_digest, money
 
@@ -773,6 +773,7 @@ def search_knowledge(context, arguments, runtime):
     refs = skills.as_knowledge_refs(hits, limit=limit)
     return _ok(context, f"本地知识库命中 {len(refs)} 条。", {
         "references": refs,
+        "potential_conflicts": research.conflicts(refs, limit=2),
         "note": "仅本地内置知识；不是项目审计证据，也不代表已取得完整原文。",
     })
 

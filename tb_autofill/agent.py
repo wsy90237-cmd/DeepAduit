@@ -872,7 +872,7 @@ class AgentRuntime:
             requested = "partial"
             summary = "部分完成：" + self._tb_balance_note()
         supporting = self._supporting_receipts()
-        summary, unsupported = claims.reconcile(summary, supporting) if supporting else (summary, [])
+        summary, unsupported = claims.reconcile(summary, supporting)
         if unsupported:
             for issue in unsupported:
                 self.context.add_gap(f"未找到与“{issue['phrase']}”对应的成功结果。")
@@ -974,7 +974,10 @@ class AgentRuntime:
                 self.context.budget.ensure_model_available()
                 self.emit("thinking", "思考中")
                 try:
-                    reply = self.client.chat_tools(self._messages, self.registry.schemas())
+                    outgoing = self._messages
+                    if getattr(self, "workflow", ""):
+                        outgoing = [dict(outgoing[0], content=outgoing[0]["content"] + self.workflow), *outgoing[1:]]
+                    reply = self.client.chat_tools(outgoing, self.registry.schemas())
                 except Exception as exc:
                     self._audit("agent_model_request", status="failed",
                                 messages=len(self._messages), scope=sorted(self.context.allowed_scope),

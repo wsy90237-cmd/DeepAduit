@@ -98,7 +98,21 @@ def needs_audit_rule(text, history=()):
         if content.startswith(("【历史记忆摘要", "以下仅为表达偏好", "【分层记忆")):
             continue
         recent.append(content)
-    return any("审定" in turn for turn in recent[-4:])
+    # Inherit the topic only for a follow-up, never by proximity alone.
+    if re.search(r"回到原表|回到刚才的表|接着填表|继续原表", value):
+        return any(_AUDIT_TOPIC.search(turn) for turn in recent)
+    if imaginative(value):
+        return False
+    if not re.search(r"^(?:那|这个|这项|继续|接着|刚才|上面|所以|怎么填|可以吗|能不能|为什么|再短|换成|改成)"
+                     r"|给经理|告诉经理|项目经理|经理同意|签批|原表|压成一句|怎么回复|短一点|再改|只要一句", value):
+        if not drafting(value, history):
+            return False
+    for turn in reversed(recent[-4:]):
+        if _AUDIT_TOPIC.search(turn):
+            return True
+        if _TOPIC_SHIFT.search(turn) or imaginative(turn):
+            break
+    return False
 
 
 def messages(text, history, key):

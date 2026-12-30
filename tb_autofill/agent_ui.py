@@ -20,7 +20,8 @@ import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, ttk
 
-from . import constitution, conversation, layered_memory, memory_store, permissions, workspace_tools, extensions, taste, taste_ui
+from . import constitution, conversation, layered_memory, review_guard, task_eval, memory_store
+from . import permissions, workspace_tools, extensions, taste, taste_ui
 from . import agent as agent_module
 from . import agent_checkpoints, agent_paths, agent_tools, ai, audit_index, brand, fields, layout, settings, theme, workspace
 from . import dialogs as messagebox
@@ -469,6 +470,8 @@ def build(app):
         if getattr(store, "path", None):
             actions.extend([("", None), ("记忆与原文", lambda: memory_store.manage(app)),
                             ("分层记忆", lambda: layered_memory.manage(app)),
+                            ("操作限制与项目流程", lambda: review_guard.manage(app)),
+                            ("运行封存题组…", lambda: task_eval.evaluate_ui(app)),
                             ("回答盲选", lambda: taste_ui.show(app)),
                             ("表达反馈", lambda: __import__("tb_autofill.feedback", fromlist=["show"]).show(app)),
                             ("技能与 MCP", lambda: extensions.manage(app))])
@@ -2045,6 +2048,8 @@ def _workspace_project(app):
         digest = ledger_digest(rows)
         info["ledger_digest"] = digest
         info["tb_version"] = digest[:16]
+    if subject is not None and getattr(app, "template_var", None) is not None:
+        info["tb_version"] = memory_store.scope(app) + "-" + _results_digest(getattr(app, "results", None))
     return info
 
 
@@ -2074,12 +2079,15 @@ def _general_chat(app, text):
         hint = feedback.style_hint(feedback.path_for(app.store))
         if hint:
             style += hint
+    policy = permissions.policy(app)
+    workflow = policy.guidance(text) if hasattr(policy, "guidance") else ""
+    style += workflow
     messages[0]["content"] += style
     preview = f"{client.base_url} · {client.model}\n{constitution.preview(client.base_url)}发送本条消息和 {len(history)} 条当前范围的对话与偏好，不自动附加账表。"
     if layered_block:
         preview += "\n包含分层记忆（仅作背景，不授予任何操作权限）。"
     if style:
-        preview += "\n包含盲选风格摘要，不含选票或样本原文。" + style
+        preview += "\n包含表达偏好或选用的项目流程。" + style
     root = getattr(app, "office_root", None)
     extension = None
     attachment = getattr(app, "office_attachment", None) if root else None
@@ -2096,7 +2104,7 @@ def _general_chat(app, text):
         app.office_btn.pack_forget()
     if archive and history and key != "general":
         preview += "\n包含本项目历史，可能涉及客户和金额。"
-    ordinary = not root and not app.loaded_subject and (not archive or key == "general")
+    ordinary = not workflow and not layered_block and not root and not app.loaded_subject and (not archive or key == "general")
     previous = db.destination(key, thread) if archive and history else ""
     if previous and previous != client.base_url:
         preview += "\n将把旧对话内容发给另一项模型服务。"
@@ -2139,11 +2147,13 @@ def _general_chat(app, text):
             if created and not results:
                 _show_delivery(app, len(created), files=created)
 
+        project_snapshot = _workspace_project(app) if root else None
+
         def work_tools():
             if root:
-                return workspace_tools.run(client, messages, root, permissions.policy(app),
+                return workspace_tools.run(client, messages, root, policy,
                                            lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension, attachment, created, style=style, results=results,
-                                           project=_workspace_project(app))
+                                           project=project_snapshot)
             return client.general_chat(messages)
         app._async("正在回复…", work_tools, finish_tools, guard_context=False, on_error=finish_tools)
         return
@@ -3427,6 +3437,10 @@ def _resume_pending(app, path, record, answer):
 def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *, continuation=None, chat_user=""):
     if app.busy or app.agent_running:
         return
+    policy = permissions.policy(app)
+    workflow = policy.guidance(objective) if hasattr(policy, "guidance") else ""
+    if workflow and not messagebox.askyesno("发送项目流程", f"{client.base_url} · {client.model}" + workflow, parent=app):
+        return _append_message(app, "sys", "未发送流程，已取消。")
     evidence_rows = {}
     evidence_gap = ""
     if "papers" in stages and indexes:
@@ -3517,7 +3531,8 @@ def _launch(app, snapshot, client, stages, scope, objective, indexes, config, *,
         export_checkpoint=checkpoint_export if continuation else None, chat_turns=chat_turns,
         archived=bool(getattr(app.store, "path", None)),
         preflight=(lambda: agent_tools.check_template_identity(context)) if "tb" in scope and stages else None)
-    runtime.permissions = permissions.policy(app)
+    runtime.permissions = policy
+    runtime.workflow = workflow
     app.agent_runtime = runtime
     app.agent_run_id = run_id
     _set_run_record(app, None)

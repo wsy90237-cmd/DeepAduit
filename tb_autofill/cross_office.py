@@ -148,15 +148,6 @@ def _read_source(source, group, amount, cancelled=None):
 
 
 def _notes_for_output(source, output, title, limitations):
-    return [
-        title or f"{source.name} 跨软件交付",
-        f"来源：{source.name}（{_cross_app(source, output)}）",
-        *("限制：" + item for item in limitations),
-        "原件未修改；本文件由本地任务生成，结论需人工复核。",
-    ]
-
-
-def _notes_for_output(source, output, title, limitations):
     items = list(limitations)
     items.append("原件未修改；本文件由本地任务生成，结论需人工复核。")
     return [
@@ -284,7 +275,7 @@ def _save(checkpoint_dir, task_id, record):
 def _message(record):
     head = f"{record['cross_app']}：{Path(record['source']).name} → {Path(record['output']).name}"
     if record["status"] == "awaiting_confirmation":
-        return head + "\n等待确认写入；确认后可继续该任务，不会重复读取来源。"
+        return head + "\n等待确认写入；确认后将重读来源并核对原件指纹。"
     if record["status"] == "blocked":
         diag = record.get("diagnostic") or {}
         return head + f"\n已停止：{diag.get('message', '未知原因')}\n" \
@@ -328,11 +319,7 @@ def _write_and_verify(root, source, output, fp, data, title, checkpoint_dir, tas
     rows = _rows_for_output(data, title, source, output)
     notes = _notes_for_output(source, output, title, data["limitations"])
     if output.exists():
-        first = verify_output(output, data, source, title)
-        if first["ok"]:
-            checks = first
-        else:
-            raise CrossOfficeError(f"输出文件 {output.name} 已存在且不是本任务产物，未覆盖。", kind="occupied")
+        raise CrossOfficeError(f"输出文件 {output.name} 已存在，未覆盖。", kind="occupied")
     else:
         try:
             _create_output(output, rows, notes)
@@ -346,7 +333,16 @@ def _write_and_verify(root, source, output, fp, data, title, checkpoint_dir, tas
                                kind="corrupt", popup=checks.get("popup", ""))
     if not _same_fingerprint(fp, fingerprint(source)):
         raise CrossOfficeError("写入期间原件发生变化，请人工复核原件与产物。", kind="blocked")
-    return {"verified": True, "checks": checks["checks"],
+    from .review_guard import audit_artifact
+    extra = {}
+    if output.suffix.lower() == ".xlsx" and data["mode"] == "group_sum":
+        extra = dict(expected_rows=len(data["sums"]), amount_column=data["amount"],
+                     expected_amounts={"合计": sum(data["sums"].values())})
+    audit = audit_artifact(output, original_path=source, original_fingerprint=fp,
+                           expected_sources=[source.name], **extra)
+    if not audit["ok"]:
+        raise CrossOfficeError("独立复核失败：" + "；".join(audit["errors"]), kind="corrupt")
+    return {"verified": True, "checks": checks["checks"] + audit["findings"],
             "output_sha256": fingerprint(output)["sha256"]}
 
 
@@ -368,9 +364,19 @@ def _execute(record, checkpoint_dir, cancelled=None):
     record["status"] = "done"
     record["data"] = data
     record["verified"] = True
+    record["created_here"] = True
     record["undo_token"] = outcome["output_sha256"]
     record["steps"].append({"step": "写入与回读", "status": "done", "checks": outcome["checks"]})
     record["updated_at"] = time.time()
+    return record
+
+
+def _completed(record):
+    output = Path(record["output"])
+    if (not output.is_file() or fingerprint(output)["sha256"] != record.get("undo_token")
+            or not Path(record["source"]).is_file()
+            or not _same_fingerprint(record["source_fingerprint"], fingerprint(Path(record["source"])))):
+        return dict(record, status="blocked", verified=False, diagnostic={"message": "来源或产物缺失或变化，请重新复核。"})
     return record
 
 
@@ -394,8 +400,11 @@ def run(source_name, output_name, *, root, group=None, amount=None, title="",
         except (OSError, ValueError, json.JSONDecodeError):
             record = None
         if record and record.get("kind") == "cross_office":
+            if (Path(record["authorized_root"]).resolve() != root or Path(record["source"]) != source
+                    or Path(record["output"]) != output):
+                raise CrossOfficeError("检查点目录不符", kind="blocked")
             if record.get("status") == "done":
-                return record
+                return _completed(record)
             if confirm:
                 record = _execute(record, directory, cancelled)
                 _save(directory, task_id, record)
@@ -421,30 +430,33 @@ def run(source_name, output_name, *, root, group=None, amount=None, title="",
     return record
 
 
-def resume(checkpoint_path, *, confirmed=True, cancelled=None):
-    """从检查点继续；未确认只返回计划，确认后执行且不重复读取来源。"""
+def resume(checkpoint_path, *, confirmed=False, cancelled=None):
+    """从检查点继续；未确认只返回计划，确认后核对来源并执行。"""
     path = Path(checkpoint_path)
     record = agent_checkpoints.load_task(path)
     if record.get("kind") != "cross_office":
         raise ValueError("不是跨软件任务检查点。")
     if record.get("status") == "done":
-        return record
+        return _completed(record)
     if confirmed:
         record = _execute(record, path.parent, cancelled)
         _save(path.parent, path.stem, record)
     return record
 
 
-def undo(output_name, *, root, checkpoint_dir=None, policy=None, confirm=True, question=""):
+def undo(output_name, *, root, checkpoint_dir=None, policy=None, confirm=None, question=""):
     """撤销本次生成的产物；只删除检查点登记且指纹匹配的文件，原件始终保留。"""
     directory = Path(checkpoint_dir) if checkpoint_dir else default_checkpoint_dir()
-    matches = find_tasks(directory, output_name=str(output_name))
-    if not matches:
+    root = Path(root).resolve()
+    matches = [(p, r) for p, r in find_tasks(directory, output_name=str(output_name))
+               if Path(r["authorized_root"]).resolve() == root and r.get("created_here")
+               and Path(r["output"]).resolve().parent == root and Path(r["source"]).resolve().parent == root
+               and r.get("status") == "done"]
+    if len(matches) != 1:
         return {"status": "blocked", "message": "找不到该产物对应的跨软件任务记录，未删除任何文件。"}
     path, record = matches[-1]
     if record.get("status") != "done" or not record.get("undo_token"):
         return {"status": "blocked", "message": "该任务没有可撤销的已完成产物。"}
-    root = Path(root).resolve()
     source = Path(record["source"])
     output = Path(record["output"])
     try:
@@ -455,9 +467,11 @@ def undo(output_name, *, root, checkpoint_dir=None, policy=None, confirm=True, q
         return {"status": "blocked", "message": "产物已变化或不存在，未删除，请人工核对。"}
     if not _same_fingerprint(record["source_fingerprint"], fingerprint(source)):
         return {"status": "blocked", "message": "原件已变化，未删除产物，请人工核对。"}
-    if policy is not None and not policy.allow("delete", f"撤销本次生成的 {output.name}",
-                                              confirm=lambda _: confirm):
+    if policy is None or not callable(confirm) or not policy.allow(
+            "delete", f"确认删除本次生成的文件？\n{output}", confirm=confirm):
         return {"status": "blocked", "message": "撤销未获授权，产物与原件均保留。"}
+    if not output.is_file() or fingerprint(output)["sha256"] != record["undo_token"]:
+        return {"status": "blocked", "message": "确认期间产物发生变化，已停止。"}
     output.unlink()
     record["status"] = "undone"
     record["steps"].append({"step": "撤销产物", "status": "done"})

@@ -132,7 +132,7 @@ class CrossOfficeTests(unittest.TestCase):
                                 group="部门", amount="金额", confirm=True,
                                 checkpoint_dir=self.checkpoints, question="生成 部门汇总.docx")
         self.assertEqual(task["status"], "done")
-        undone = cross_office.undo("部门汇总.docx", root=self.root,
+        undone = cross_office.undo("部门汇总.docx", root=self.root, confirm=lambda _: True,
                                    checkpoint_dir=self.checkpoints, policy=self.policy("标准"),
                                    question="撤销 部门汇总.docx")
         self.assertEqual(undone["status"], "undone")

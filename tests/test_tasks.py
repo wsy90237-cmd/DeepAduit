@@ -71,7 +71,9 @@ class TaskRecordTests(unittest.TestCase):
         record = tasks.start(self.store, goal="算一下今天的订单", path=book, day="2026-12-30",
                              day_text="今天", scope="shop:朝阳店")
         self.assertEqual(tasks.check(record, book), "same")
-        other = build_book(self.root / "新店订单.xlsx", base_rows())
+        # Rebuilding an XLSX changes ZIP timestamps. Use a byte-identical copy.
+        other = self.root / "新店订单.xlsx"
+        other.write_bytes(book.read_bytes())
         self.assertEqual(tasks.check(record, other), "same")  # 内容相同即同一指纹
         changed = build_book(self.root / "朝阳店订单.xlsx", base_rows()[:3])
         self.assertEqual(tasks.check(record, changed), "changed")

@@ -309,7 +309,9 @@ class AgentUiSmokeTests(unittest.TestCase):
             "Agent 未在时限内结束："
             f"{app.agent_state_var.get()}；最后事件：{[event.title for event in app.agent_events][-5:]}")
         if follow_up:
-            self.assertEqual(result.status, "done", result.error)
+            # The follow-up deliberately claims "已核对科目数" with no tool call.
+            self.assertEqual(result.status, "partial", result.error)
+            self.assertIn("尚未核对科目数", result.summary)
             self.assertEqual(result.artifacts, ())
             result, = first_results
             path = Path(result.artifacts[0]["path"])

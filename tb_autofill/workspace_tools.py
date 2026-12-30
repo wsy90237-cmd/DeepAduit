@@ -8,8 +8,13 @@ from pathlib import Path
 from . import computer
 
 from . import ai, cross_office, office, permissions, research, review_table
-from . import conversation
+from . import conversation, claims
 from .conversation import CHARTER
+
+def _confirmed(question, output, undo=False):
+    verb = "撤销" if undo else _CONFIRM_WORDS.pattern
+    return bool(re.fullmatch(rf"\s*(?:请)?(?:{verb})\s*[《“]?{re.escape(output)}[》”]?[。！!]?\s*", question))
+
 
 _REVIEW_ACTIONS = {"review_transfers", "dedupe_table", "resume_review"}
 _CONFIRM_WORDS = re.compile(r"确认生成|确认写入|确认输出|直接生成|立即生成|直接输出|同意写入|确认并生成")
@@ -27,6 +32,8 @@ ACTIONS = {
     "dedupe_table": '对报名/名单 Excel 去重并标出冲突，生成新文件。name 为源文件名；data 为 JSON 字符串 {"output":"输出.xlsx","confirm":false}',
     "resume_review": '继续待确认或受阻的复核任务。name 为输出文件名或任务编号；data 可选 {"output":"输出.xlsx","confirm":true}',
     "cross_office": '在授权目录完成跨软件交付并回读核对。name 为来源文件名；data 为 JSON 字符串 {"output":"报告.docx","group":"分组列","amount":"金额列","title":"标题","confirm":false,"undo":false}',
+    "research": '多来源研究与冲突检查。name 为检索词，data 为 JSON 字符串 {"files":["甲.txt","乙.txt"]}，仅用户明确指定的项目文件',
+    "diff_files": "比较两个版本的文本节选。name 为旧文件名，data 为新文件名",
     "preview": "只读预览授权目录中的文件，展示来源、日期与节选，不修改原件。name 为文件名",
 }
 
@@ -45,7 +52,31 @@ def execute(root, policy, confirm, action, name="", data=None):
         return compute(name, json.loads(data or "[]"))
     if action == "list":
         return "\n".join(p.name for p in root.iterdir() if p.suffix.lower() in office.FORMATS)[:4000]
+    if action == "research":
+        options = _json_options(data)
+        files = options.get("files", []) if options is not None else None
+        if not isinstance(files, list) or len(files) > 6:
+            raise ValueError
+        evidence = []
+        for filename in files:
+            path = office.target(root, filename)
+            item = research.preview(path, max_chars=600)
+            if not item["ok"]:
+                raise ValueError
+            item["source"] = path.name
+            if item["limited"]:
+                item["locator"] += "（仅节选）"
+            evidence.append(item)
+        report = research.bundle(name, evidence=evidence, internal=not files)
+        return json.dumps(report, ensure_ascii=False)
     p = office.target(root, name)
+    if action == "diff_files":
+        other = office.target(root, data)
+        report = research.diff_files(p, other)
+        if not report["ok"]:
+            raise ValueError
+        report["before"]["source"], report["after"]["source"] = p.name, other.name
+        return json.dumps(report, ensure_ascii=False)
     if action == "preview":
         item = research.preview(p)
         head = f"来源：{item['source']}\n日期：{item['date']}\n定位：{item['locator']}"
@@ -177,11 +208,12 @@ def _review_action(action, name, data, question, root, policy, cancelled, create
         if not matches:
             matches = [item for item in review_table.find_tasks(checkpoint_dir, task_id=target)
                        if item[1].get("status") in {"awaiting_confirmation", "blocked"}]
-        if not matches:
-            return "没有找到等待继续的复核任务。"
+        matches = [(p, t) for p, t in matches if review_table.matches_scope(t, root, project)]
+        if len(matches) != 1:
+            return "当前项目和授权目录中没有唯一待续任务，请核对版本与任务编号。"
         checkpoint, _task = matches[0]
-        confirmed = bool(options.get("confirm", True))
-        result = review_table.resume_review(checkpoint, confirmed=confirmed)
+        confirmed = _confirmed(question, _task["output"]["name"])
+        result = review_table.resume_review(checkpoint, confirmed=confirmed, root=root, project=project)
         return _review_result(result, created)
 
     output = options.get("output")
@@ -209,7 +241,7 @@ def _review_action(action, name, data, question, root, policy, cancelled, create
             source_path.resolve(), template_path.resolve() if template_path else None}:
         return "输出文件不能覆盖来源或模板，未写入任何文件。"
     kind = "transfer_review" if action == "review_transfers" else "dedupe_conflicts"
-    confirmed = bool(options.get("confirm")) or bool(_CONFIRM_WORDS.search(question))
+    confirmed = _confirmed(question, output)
     if cancelled.is_set():
         raise ai.AIError("已停止。")
     task = review_table.start_review(
@@ -219,7 +251,7 @@ def _review_action(action, name, data, question, root, policy, cancelled, create
     return _review_result(task, created)
 
 
-def _cross_office_action(name, data, question, root, policy, cancelled, created, checkpoint_dir=None):
+def _cross_office_action(name, data, question, root, policy, cancelled, created, checkpoint_dir=None, confirm=None, project=None):
     """跨软件交付入口：校验授权文件名，调用本地任务流程与撤销。"""
     options = _json_options(data)
     if options is None:
@@ -227,12 +259,18 @@ def _cross_office_action(name, data, question, root, policy, cancelled, created,
     if not policy.allow("create"):
         raise PermissionError
     co_dir = (Path(checkpoint_dir) / "cross_office") if checkpoint_dir else cross_office.default_checkpoint_dir()
-    if options.get("undo"):
+    if project:
+        from hashlib import sha256
+        scope = json.dumps(project, sort_keys=True, default=str).encode()
+        co_dir = co_dir / sha256(scope).hexdigest()
+    if options.get("undo") is True:
         output = str(options.get("output") or name or "").strip()
         if not output:
             return "请提供要撤销的输出文件名。"
+        if not _confirmed(question, output, undo=True) or not confirm:
+            return "未确认撤销，文件保留。"
         result = cross_office.undo(output, root=root, checkpoint_dir=co_dir,
-                                   policy=policy, question=question)
+                                   policy=policy, question=question, confirm=confirm)
         if result.get("status") == "undone":
             target = root / output
             if target in created:
@@ -245,7 +283,7 @@ def _cross_office_action(name, data, question, root, policy, cancelled, created,
     output = output.strip()
     if output not in question:
         return "输出文件名需来自用户明确要求，未写入任何文件。"
-    confirmed = bool(options.get("confirm")) or bool(_CONFIRM_WORDS.search(question))
+    confirmed = _confirmed(question, output)
     if cancelled.is_set():
         raise ai.AIError("已停止。")
     task = cross_office.run(name, output, root=root, group=options.get("group"),
@@ -264,6 +302,10 @@ def _cross_office_action(name, data, question, root, policy, cancelled, created,
 def run(client, messages, root, policy, confirm, cancelled, extension=None, attachment=None, created=None, *, style="", results=None, project=None, checkpoint_dir=None):
     actions = dict(ACTIONS)
     question = messages[-1].get("content", "")
+    if re.search(r"只(?:给你|允许|能|要|需)?(?:拟稿|起草|草拟|写草稿)|仅(?:限)?拟稿", question):
+        # A draft does not need a directory listing or any tool privileges.
+        draft = client.general_chat(messages)
+        return claims.reconcile(draft, ())[0]
     aggregate = (attachment and attachment.suffix.lower() == ".xlsx" and
                  re.search(r"按.{1,20}(?:汇总|合计|求和)|(?:汇总|合计|求和).{0,10}按", question)
                  and not re.search(r"不要汇总|不用汇总|无需汇总", question))
@@ -289,8 +331,9 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
                  "简单任务只说完成情况和核对结果。两三组数字用自然语句，不重复列出表格和算式，不能从节选推断全表完整。"}, *messages[1:]]
     messages[0]["content"] += ("按列汇总 Excel 金额必须优先用 group_sum 读全表，不能用节选手工相加。"
                                "按原始单位转述金额，未标明币种的数字禁止添加元或货币符号。输出文件名必须来自用户原话。data 中 group 和 amount 用表头实际列名。"
+                               "多来源研究用 research，版本改动用 diff_files。分开列出知识参考与项目证据，保留编号、日期与出处。"
                                "资金往来异常复核用 review_transfers，活动报名等去重冲突用 dedupe_table；"
-                               "未获用户明确确认时 confirm 为 false，先返回计划与待确认项；用户确认后用 resume_review 继续，不重复读取来源。"
+                               "先返回计划。仅用户单独输入“确认生成 文件名”可执行，复核计划用 resume_review 继续。模型参数不代表确认。"
                                "跨软件交付（如把 Excel 汇总生成 Word/PDF/PPT/Excel 文件）用 cross_office，"
                                "data 可带 group/amount/title/confirm/undo；撤销本次产物用 cross_office 且 undo 为 true，原件始终保留。")
     if attachment:
@@ -299,6 +342,8 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
     outputs = []
     approved_data = False
     aggregated = False
+    verified = False
+    planned = False
     for _ in range(8):
         if cancelled.is_set():
             break
@@ -306,7 +351,13 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
         if not reply["tool_calls"]:
             if aggregate and not aggregated:
                 return "还没有完成整表汇总。请确认第一行的分组列名和金额列名。"
+            receipts = [claims.receipt("create", True, p.name, ("write",)) for p in created if p.is_file()]
+            if verified:
+                receipts.append(claims.receipt("verify", True, declared=("verify",)))
             body = reply["content"]
+            if planned:
+                body = re.sub(r"已(?:经)?生成(?:了)?(?:执行)?计划", "计划如下", body)
+            body, _ = claims.reconcile(body, receipts)
             return body + "".join(line for line in outputs if line.strip().removeprefix("已写入 ") not in body)
         messages.append(reply["message"])
         for call in reply["tool_calls"]:
@@ -317,12 +368,26 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
             try:
                 if not all(isinstance(v, str) for v in (action, name, data)) or action not in actions:
                     raise ValueError
+                if action == "research":
+                    opts = _json_options(data)
+                    if opts is None or not isinstance(opts.get("files", []), list) or any(
+                            not isinstance(f, str) or f not in question for f in opts.get("files", [])):
+                        raise PermissionError
+                if action == "diff_files" and (name not in question or data not in question):
+                    raise PermissionError
+                if action in {"create", "copy", "organize", "group_sum"} and re.search(
+                        r"不要|不许|禁止|别(?:直接)?(?:写|生成|保存)|只(?:看|读|预览)|等我确认|先给计划", question):
+                    if action != "group_sum" or (_json_options(data) or {}).get("output"):
+                        raise PermissionError
                 if attachment and action in {"read","group_sum"}:
                     if name not in ("", attachment.name, "input"+attachment.suffix.lower()):
                         raise PermissionError
                     name = attachment.name
-                if attachment and action == "create" and (not name or name not in question):
+                if action == "copy" and (not data or data not in question):
                     raise PermissionError
+                if action == "create" and (not name or name not in question):
+                    raise PermissionError
+                previous_count = len(created)
                 if action in _REVIEW_ACTIONS:
                     result = _review_action(action, name, data, question, root, policy,
                                             cancelled, created, project, checkpoint_dir)
@@ -331,7 +396,7 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
                         raise ai.AIError("已停止。")
                 elif action == "cross_office":
                     result = _cross_office_action(name, data, question, root, policy,
-                                                  cancelled, created, checkpoint_dir)
+                                                  cancelled, created, checkpoint_dir, confirm, project)
                     outputs.extend("\n" + line for line in str(result).splitlines() if line.strip())
                     if cancelled.is_set():
                         raise ai.AIError("已停止。")
@@ -339,6 +404,7 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
                     info = {}
                     result, output = summarize(root, name, data, policy, question, cancelled, info=info)
                     aggregated = True
+                    verified = True
                     if results is not None and info:
                         results.append(info)
                     if output:
@@ -350,6 +416,10 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
                     result = extension.call(action, name, data, confirm, policy)
                 else:
                     result = execute(root, policy, confirm, action, name, json.loads(data) if action == "create" else data)
+                if action in (*_REVIEW_ACTIONS, "cross_office"):
+                    planned |= "等待确认写入" in result
+                if action in (*_REVIEW_ACTIONS, "group_sum", "cross_office") and len(created) > previous_count:
+                    verified = True
                 if action == "organize":
                     outputs.append("\n"+result)
                 if action in ("create", "copy"):
@@ -373,6 +443,7 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
                 result = str(result)[:5870] + "\n【仅展示部分结果，不能视为完整明细】"
             result = str(result)
             # 同轮已确认的数据只在本机重算，不再重复询问纯数字运算结果。
+            result = result.replace(str(root), "【授权目录】")
             derived = action == "calculate" and approved_data and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", result)
             if not derived and not policy.allow("remote", f"发送工具结果给 {client.base_url} · {client.model}\n{result}", confirm):
                 return "未发送工具结果。" + "".join(outputs)

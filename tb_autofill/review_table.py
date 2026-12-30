@@ -719,7 +719,10 @@ def _build_dedupe_book(task):
 
 
 def _replace_file(source, target):
-    os.replace(source, target)
+    if os.name == "nt":
+        os.rename(source, target)
+    else:
+        os.link(source, target)
 
 
 def _save_atomic(book, target):
@@ -946,7 +949,8 @@ def _compute_task_id(kind, source, output, template, project):
     payload = [kind, source["path"], source["sha256"],
                template["sha256"] if template else "",
                str(output), project.get("subject", ""), project.get("period", ""),
-               project.get("tb_version", "")]
+               project.get("tb_version", ""), project.get("subject_id", ""),
+               project.get("ledger_digest", ""), template["path"] if template else ""]
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
 
@@ -1258,7 +1262,7 @@ def start_review(kind, source_path, output_path, *, template_path=None, project=
         if checkpoint.is_file():
             existing = agent_checkpoints.load_task(checkpoint)
             if existing.get("status") == "done":
-                return _view(existing)
+                return resume_review(checkpoint)
             if confirm:
                 return resume_review(checkpoint, confirmed=True)
             return _view(existing)
@@ -1347,13 +1351,25 @@ def _error_view(kind, message, *, status, directory=None, output=None):
     return task
 
 
-def resume_review(checkpoint_path, *, confirmed=False, now=None):
+def matches_scope(task, root, project):
+    root = Path(root).resolve()
+    if task.get("project") != _clean_project(project):
+        return False
+    if Path(task["authorization"]["root"]).resolve() != root:
+        return False
+    return all(Path(task[key]["path"]).resolve().parent == root
+               for key in ("source", "output", "template") if task.get(key))
+
+
+def resume_review(checkpoint_path, *, confirmed=False, now=None, root=None, project=None):
     """从检查点继续；已完成的步骤不重复执行，写入前核对实际产物与来源。"""
     path = Path(checkpoint_path)
     directory = path.parent.parent
     try:
         with agent_checkpoints.claim_file(path):
             task = agent_checkpoints.load_task(path)
+            if root is not None and not matches_scope(task, root, project):
+                raise ValueError("项目或授权目录已变化")
             if task.get("status") == "done":
                 artifact = task.get("artifact") or {}
                 output = Path(artifact.get("path", ""))

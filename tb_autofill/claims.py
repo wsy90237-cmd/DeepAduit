@@ -149,6 +149,10 @@ class _Evidence:
 
 
 def _question(match, text):
+    prefix = text[max(0, match.start() - 32):match.start()]
+    if not re.search(r"但|却|不过|然而", prefix[-8:]) and re.search(r"(?:(?:无法|不能|尚未|不足以|未能)(?:确认|判断|证明|确定|表明|认定)|没有证据(?:证明|表明)?)"
+                 r"[^，。；！？：、\n]{0,12}$|(?:是否|能否确认|能否证明)[^，。；！？：、\n]{0,8}$", prefix):
+        return True
     tail = text[match.end():]
     stop = re.search(r"[。！？\n]", tail)
     clause = tail[:stop.start()] if stop else tail
@@ -243,7 +247,7 @@ class StreamClaimGuard:
     def _out(self, text):
         if not text:
             return
-        self.context = (self.context + text)[-8:]
+        self.context = (self.context + text)[-32:]
         self.chunks.append(text)
         if self.emit_callback is not None:
             self.emit_callback(text)

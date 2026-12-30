@@ -36,4 +36,8 @@ class Permissions:
 
 
 def policy(app):
-    return getattr(app, "assistant_permissions", None) or Permissions()
+    base = getattr(app, "assistant_permissions", None) or Permissions()
+    if not getattr(getattr(app, "store", None), "path", None):
+        return base
+    from .review_guard import ScopedPolicy
+    return ScopedPolicy(base, app)

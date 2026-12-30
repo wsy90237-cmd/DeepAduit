@@ -32,8 +32,8 @@ class LayeredLimits:
                     for key, decision in (group or {}).items():
                         if layer in LAYERS and decision in DECISIONS:
                             self._rules[(layer, key)] = decision
-            except (OSError, ValueError):
-                self._rules = {}
+            except (OSError, ValueError) as exc:
+                raise ValueError("权限文件无法读取，已停止操作") from exc
 
     def _save(self):
         if not self.path:
@@ -262,3 +262,121 @@ class SkillDrafts:
 
 def default_limits_path():
     return agent_checkpoints.data_dir() / "limits.json"
+
+
+class ScopedPolicy:
+    """Capture the current project and conversation before leaving the UI thread."""
+    def __init__(self, base, app):
+        from hashlib import sha256
+        self.base = base
+        directory = Path(app.store.path).parent / "agent"
+        project = repr(getattr(app, "loaded_subject", None))
+        thread = str(getattr(app, "memory_thread", None) or "default")
+        def scoped(value):
+            return sha256(value.encode()).hexdigest()[:32]
+        self.paths = {"global": directory / "limits.json",
+                      "project": directory / ("project-" + scoped(project) + ".json"),
+                      "task": directory / ("thread-" + scoped(project + "/" + thread) + ".json")}
+        self.skills_path = directory / ("skills-" + scoped(project) + ".json")
+
+    @property
+    def mode(self):
+        return self.base.mode
+
+    def allow(self, action, details="", confirm=None):
+        try:
+            for path in self.paths.values():
+                if LayeredLimits(path).deny(action):
+                    return False
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+        return self.base.allow(action, details, confirm)
+
+    def guidance(self, question):
+        lines = []
+        import re
+        for item in SkillDrafts(self.skills_path).active():
+            if re.search(r"@" + re.escape(item["name"]) + r"(?=$|[\s，。；、：])", question):
+                lines.append(item["name"] + "：" + "；".join(item["steps"] + item["limitations"]))
+        return ("\n用户选用的流程，仅供参考，不授予操作权限。\n" + "\n".join(lines)) if lines else ""
+
+
+def manage(app):
+    import tkinter as tk
+    from tkinter import ttk, simpledialog
+    from . import permissions, dialogs
+    if app.busy or app.agent_running:
+        return dialogs.showinfo("任务进行中", "请在任务结束后调整限制。", parent=app)
+    policy = permissions.policy(app)
+    win = tk.Toplevel(app)
+    win.title("操作限制与项目流程")
+    win.transient(app)
+    win.grab_set()
+    panel = ttk.Frame(win, padding=16)
+    panel.pack(fill="both", expand=True)
+    layers = {"全局": "global", "当前项目": "project", "当前对话": "task"}
+    actions = {"创建文件": "create", "删除文件": "delete", "移动文件": "move",
+               "桌面操作": "desktop", "执行脚本": "script", "发送工具结果": "remote"}
+    ttk.Label(panel, text="任一层禁止即生效。解除限制仍保留基础权限。").pack(anchor="w")
+    bar = ttk.Frame(panel)
+    bar.pack(fill="x", pady=8)
+    layer = ttk.Combobox(bar, values=list(layers), state="readonly", width=12)
+    action = ttk.Combobox(bar, values=list(actions), state="readonly", width=14)
+    for combo in (layer, action):
+        combo.current(0)
+        combo.pack(side="left", padx=3)
+    info = ttk.Label(panel)
+    info.pack(anchor="w")
+
+    def refresh(*_):
+        blocked = [label for label, key in layers.items()
+                   if LayeredLimits(policy.paths[key]).deny(actions[action.get()])]
+        info.configure(text="禁止范围：" + ("、".join(blocked) or "无"))
+
+    def change(deny):
+        key = layers[layer.get()]
+        limits = LayeredLimits(policy.paths[key])
+        if deny:
+            limits.set(key, actions[action.get()], DENY)
+        else:
+            limits.revoke(key, actions[action.get()])
+        refresh()
+
+    action.bind("<<ComboboxSelected>>", refresh)
+    ttk.Button(bar, text="禁止", command=lambda: change(True)).pack(side="left")
+    ttk.Button(bar, text="解除本层限制", command=lambda: change(False)).pack(side="left")
+    refresh()
+    ttk.Separator(panel).pack(fill="x", pady=12)
+    ttk.Label(panel, text="项目流程 · 启用后，在消息中输入 @流程名 调用。").pack(anchor="w")
+    box = tk.Listbox(panel, width=62, height=7, exportselection=False)
+    box.pack(fill="both", expand=True, pady=6)
+    skills = SkillDrafts(policy.skills_path)
+    labels = {"draft": "草稿", "active": "已启用", "revoked": "已撤回"}
+
+    def redraw():
+        box.delete(0, "end")
+        for item in skills.list():
+            box.insert("end", labels[item["status"]] + "   @" + item["name"])
+
+    def edit(op):
+        if op == "draft":
+            name = (simpledialog.askstring("新建流程", "名称（不含 @）", parent=win) or "").strip()
+            if not name or len(name) > 60 or skills.peek(name):
+                return
+            steps = simpledialog.askstring("新建流程", "用中文分号分隔各步。不要写入密钥。", parent=win)
+            parts = [v.strip() for v in (steps or "").split("；") if v.strip()]
+            if parts:
+                skills.draft(name, parts)
+        elif box.curselection():
+            item = skills.list()[box.curselection()[0]]
+            name = item["name"]
+            if op == "revoke":
+                skills.revoke(name)
+            elif item["status"] == "draft" and dialogs.askyesno(
+                    "确认启用 " + name, "\n".join(item["steps"]), parent=win):
+                skills.approve(name, confirm=True)
+        redraw()
+
+    redraw()
+    for label, op in (("新增草稿", "draft"), ("查看并启用", "approve"), ("撤回", "revoke")):
+        ttk.Button(panel, text=label, command=lambda k=op: edit(k)).pack(side="left", padx=3)
