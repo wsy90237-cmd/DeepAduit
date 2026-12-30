@@ -2028,6 +2028,25 @@ def _record_model_usage(app, client, *, ok=True, started=None, reply=None):
         return None
 
 
+def _workspace_project(app):
+    """把当前已确认的主体、期间和账套/TB指纹交给本地可复核任务。"""
+    info = {}
+    subject = getattr(app, "loaded_subject", None)
+    if subject is not None:
+        info["subject"] = str(getattr(subject, "name", "") or "")
+        info["subject_id"] = str(getattr(subject, "id", "") or "")
+        year, month = getattr(subject, "year", 0), getattr(subject, "month", 0)
+        if year and month:
+            info["period"] = f"{int(year)}-{int(month):02d}"
+    rows = getattr(app, "rows", None) or ()
+    if rows:
+        from .models import ledger_digest
+        digest = ledger_digest(rows)
+        info["ledger_digest"] = digest
+        info["tb_version"] = digest[:16]
+    return info
+
+
 def _general_chat(app, text):
     try:
         client = ai.DeepSeekClient.from_store(app.store)
@@ -2114,7 +2133,8 @@ def _general_chat(app, text):
         def work_tools():
             if root:
                 return workspace_tools.run(client, messages, root, permissions.policy(app),
-                                           lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension, attachment, created, style=style, results=results)
+                                           lambda msg: workspace_tools.ask(app, cancelled, msg), cancelled, extension, attachment, created, style=style, results=results,
+                                           project=_workspace_project(app))
             return client.general_chat(messages)
         app._async("正在回复…", work_tools, finish_tools, guard_context=False, on_error=finish_tools)
         return

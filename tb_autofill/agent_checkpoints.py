@@ -102,6 +102,39 @@ def _completed(record):
         return False
 
 
+def save_task(path, record):
+    """保存通用任务检查点（复用原子写入）。"""
+    write_json(Path(path), record)
+    return Path(path)
+
+
+def load_task(path):
+    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or record.get("version") != 1:
+        raise ValueError("无法识别任务进度文件。")
+    return record
+
+
+@contextmanager
+def claim_file(path):
+    """同一检查点文件只允许一个运行持有。"""
+    import msvcrt
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.with_suffix(".lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise StaleContextError("该任务正在另一运行中，请稍后重新打开待办。") from exc
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 @contextmanager
 def claim(path, record):
     import msvcrt
