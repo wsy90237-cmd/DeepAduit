@@ -90,9 +90,15 @@ def needs_audit_rule(text, history=()):
         return True
     if _TOPIC_SHIFT.search(value):
         return False
-    recent = [str(turn.get("content") or "") for turn in (history or ())
-              if isinstance(turn, dict) and turn.get("role") == "user"][-4:]
-    return any("审定" in turn for turn in recent)
+    recent = []
+    for turn in history or ():
+        if not isinstance(turn, dict) or turn.get("role") != "user":
+            continue
+        content = str(turn.get("content") or "")
+        if content.startswith(("【历史记忆摘要", "以下仅为表达偏好")):
+            continue
+        recent.append(content)
+    return any("审定" in turn for turn in recent[-4:])
 
 
 def messages(text, history, key):

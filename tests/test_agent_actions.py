@@ -98,6 +98,17 @@ class DraftClaimTests(unittest.TestCase):
         self.assertNotIn("已发给", joined)
         self.assertNotIn("已注明", joined)
         self.assertIn(self.DRAFT, joined)
+        self.assertIn("以下是发给项目经理的拟稿", joined)
+
+        for text, expected in (("已把结论写进了底稿。", "尚未把结论写进底稿。"),
+                               ("已为你生成报告。", "尚未生成报告。")):
+            seen = []
+            raw = "".join(sse(text[i:i + 2]) for i in range(0, len(text), 2)) + \
+                sse(finish="stop") + "data: [DONE]\n\n"
+            value = self.client(lambda path, body: [raw.encode("utf-8")]).general_chat(
+                self.messages, on_delta=seen.append)
+            self.assertEqual("".join(seen), expected)
+            self.assertEqual(value, expected)
 
         raw = sse("第一段先到，") + sse("最后一段后到。", finish="stop") + "data: [DONE]\n\n"
         seen = []

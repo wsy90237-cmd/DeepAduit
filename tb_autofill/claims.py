@@ -45,7 +45,7 @@ _WRITE_PLACE = re.compile(
     _GUARD + r"(?:已经|已)在(?P<loc>[^，。；\n]{0,10}?)(?P<verb>"
     + _alternation(_WRITE_VERBS) + r")(?:了|好了)?")
 _WRITE = re.compile(
-    _GUARD + r"(?:已经|已)(?:为你|帮你|替你)?(?:把[^，。；\n：:]{0,14}?)?(?P<verb>"
+    _GUARD + r"(?:已经|已)(?:为你|帮你|替你)?(?:把(?P<obj>[^，。；\n：:]{0,14}?))?(?P<verb>"
     + _alternation(_WRITE_VERBS) + r")(?:了|好|完成|成功|完毕)?")
 _WRITE_BA = re.compile(
     _GUARD + r"把(?P<obj>[^，。；\n：:]{0,14}?)(?P<verb>"
@@ -145,7 +145,7 @@ def _replace(category, match, failed):
         if failed:
             return "发送未成功" + (f"（尚未发给{target}）" if target else "")
         return "尚未发送" + (f"，以下是发给{target}的拟稿" if target else "")
-    if "obj" in groups:
+    if groups.get("obj"):
         obj = groups.get("obj").strip()
         return (f"未能把{obj}{verb}" if failed else f"尚未把{obj}{verb}")
     if "loc" in match.groupdict():
@@ -180,10 +180,11 @@ def reconcile(text, receipts=()):
 
 def _trigger_words():
     tokens = {"已", "已经", "已在"}
-    for verbs in (_SEND_VERBS, _WRITE_VERBS, _VERIFY_VERBS):
-        for verb in verbs:
-            tokens.add("已" + verb)
-            tokens.add("已经" + verb)
+    for aux in ("", "为你", "帮你", "替你"):
+        for verbs in (_SEND_VERBS, _WRITE_VERBS, _VERIFY_VERBS):
+            for verb in verbs:
+                tokens.add("已" + aux + verb)
+                tokens.add("已经" + aux + verb)
     return tokens
 
 
@@ -193,10 +194,16 @@ for _token in _trigger_words():
         _PENDING.add(_token[:_index])
 
 
+_BA_START = re.compile(r"(?:已经|已)(?:为你|帮你|替你)?把[^，。；\n：:]{0,14}$")
+
+
 def _held_length(text):
-    for size in range(min(len(text), 6), 0, -1):
+    for size in range(min(len(text), 8), 0, -1):
         if text[-size:] in _PENDING:
             return size
+    match = _BA_START.search(text)
+    if match:
+        return len(text) - match.start()
     return 0
 
 
@@ -234,6 +241,7 @@ class StreamClaimGuard:
             self.pending = ""
 
     def _process(self, *, final):
+        deferred = False
         while self.pending:
             combined = self.context + self.pending
             offset = len(self.context)
@@ -251,6 +259,13 @@ class StreamClaimGuard:
             _, _, category, match = found
             start = match.start() - offset
             end = match.end() - offset
+            if not final and match.end() >= len(combined):
+                # 可能继续吃进字词或“了/好”等后缀，等下一块或结束时再改写。
+                if start > 0:
+                    self._out(self.pending[:start])
+                    self.pending = self.pending[start:]
+                deferred = True
+                break
             verb = match.groupdict().get("verb") or ""
             supported, failed = self.evidence.decide(category, verb)
             if supported or _question(match, combined):
@@ -259,6 +274,8 @@ class StreamClaimGuard:
                 continue
             self._out(self.pending[:start] + _replace(category, match, failed))
             self.pending = self.pending[end:]
+        if deferred and not final:
+            return
         if not self.pending:
             return
         if final:
