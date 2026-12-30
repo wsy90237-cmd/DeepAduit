@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from . import computer
 
-from . import ai, cross_office, office, permissions, review_table
+from . import ai, cross_office, office, permissions, research, review_table
 from . import conversation
 from .conversation import CHARTER
 
@@ -27,6 +27,7 @@ ACTIONS = {
     "dedupe_table": '对报名/名单 Excel 去重并标出冲突，生成新文件。name 为源文件名；data 为 JSON 字符串 {"output":"输出.xlsx","confirm":false}',
     "resume_review": '继续待确认或受阻的复核任务。name 为输出文件名或任务编号；data 可选 {"output":"输出.xlsx","confirm":true}',
     "cross_office": '在授权目录完成跨软件交付并回读核对。name 为来源文件名；data 为 JSON 字符串 {"output":"报告.docx","group":"分组列","amount":"金额列","title":"标题","confirm":false,"undo":false}',
+    "preview": "只读预览授权目录中的文件，展示来源、日期与节选，不修改原件。name 为文件名",
 }
 
 
@@ -45,6 +46,12 @@ def execute(root, policy, confirm, action, name="", data=None):
     if action == "list":
         return "\n".join(p.name for p in root.iterdir() if p.suffix.lower() in office.FORMATS)[:4000]
     p = office.target(root, name)
+    if action == "preview":
+        item = research.preview(p)
+        head = f"来源：{item['source']}\n日期：{item['date']}\n定位：{item['locator']}"
+        if item["limited"]:
+            head += "\n【仅节选，不能作为全表汇总依据】"
+        return head + "\n" + item["excerpt"]
     if action == "read":
         return office.read(p)
     if action == "open" and p.is_file() and policy.allow("desktop", "打开文档\n" + str(p), confirm):
