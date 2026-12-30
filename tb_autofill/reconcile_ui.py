@@ -302,16 +302,17 @@ class ReconcileDialog(tk.Toplevel):
         self._fill_tree()
         store = getattr(self.app, "store", None)
         if getattr(store, "path", None) and not getattr(self.app, "loaded_subject", None):
-            from . import tasks
+            from . import tasks, routing
             pending = sum(counts[key] for key in reconcile.CATEGORY_ORDER if key != "matched")
             try:
-                tasks.save(store, {
+                self.app.pending_task = tasks.save(store, {
                     "kind": "reconcile", "scope": "general", "goal": "核对两张表",
                     "input_fingerprint": {k: self.state[k]["digest"] for k, _ in SIDES},
                     "rule_version": "reconcile/1", "summary": "上次对账：" + " · ".join(parts),
                     "state": "needs_check" if pending else "done",
                     "next_step": "重新选择两张表和核对列",
                 })
+                routing.record(store, "local", task="reconcile", ok=True, pending=pending, operations=1)
             except OSError:
                 self.status.configure(text="对账已完成，但未能保存进度。", fg=theme.BAD)
         return result

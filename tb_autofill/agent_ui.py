@@ -1069,7 +1069,6 @@ def _append_message(app, role, text):
         _insert_prose(app, body, role)
         if role == "agent" and body:
             _attach_copy(app, body)
-            _feedback_attach(app, body, app.agent_chat)
     app.agent_chat.configure(state="disabled")
     if follow:
         _scroll_latest(app)
@@ -1100,6 +1099,12 @@ def _attach_copy(app, text):
             app.after_cancel(label._reset)
         label._reset = app.after(1200, reset)
 
+    def cancel_reset(_event):
+        if getattr(label, "_reset", None) is not None:
+            app.after_cancel(label._reset)
+            label._reset = None
+
+    label.bind("<Destroy>", cancel_reset)
     label.bind("<Button-1>", copy)
     label.bind("<Enter>", lambda _e: label.configure(fg=theme.INK) if label.cget("text") == "复制" else None)
     label.bind("<Leave>", lambda _e: label.configure(fg=SEC) if label.cget("text") == "复制" else None)
@@ -1164,7 +1169,6 @@ def _finish_general_stream(app, session, text, status):
             body = text.strip()
             _insert_prose(app, body, "agent")
             _attach_copy(app, body)
-            _feedback_attach(app, body, chat)
         elif status in {"stopped", "interrupted"} and session["shown"].strip():
             _insert_prose(app, session["shown"].strip(), "agent")
             chat.insert("end", "已停止\n" if status == "stopped" else "已中断\n", "sys")
@@ -2176,6 +2180,16 @@ def _general_chat(app, text):
     app._async("正在回复…", work, finish, guard_context=False, on_error=finish)
 
 
+def _local_reconciliation(app, text):
+    if app.loaded_subject or getattr(app, "office_root", None):
+        return False
+    return bool(re.fullmatch(
+        r"(?:请|麻烦)?(?:帮我)?(?:看一下|看看|核对一下|核对|比较一下|比较|查一下)?"
+        r"(?:这)?两(?:份|张|个)?(?:表格|表|文件|清单|账单)?(?:之间)?"
+        r"(?:哪里对不上|哪儿对不上|哪里不一致|有什么差异|对不上|对账|核对|的差异)[呢吗？?。！!]*"
+        r"|(?:请|帮我)?(?:两表对账|打开两表对账|核对两张表)[。！!]?", text.strip()))
+
+
 def _send(app):
     text = app.agent_input.get("1.0", "end").strip()
     if not text:
@@ -2204,6 +2218,18 @@ def _send(app):
         respond(text)
         return
     if getattr(app, "agent_prompt_active", None) is not None:
+        return
+    if _local_reconciliation(app, text):
+        from . import reconcile_ui
+        app.agent_input.delete("1.0", "end")
+        _sync_send_state(app)
+        _append_message(app, "me", text)
+        _append_message(app, "agent", "请选择两份文件、工作表和核对列。对账在本机完成。")
+        dialog = getattr(app, "resume_reconcile", None)
+        if dialog is None or not dialog.winfo_exists():
+            app.resume_reconcile = reconcile_ui.open_dialog(app)
+        else:
+            dialog.lift()
         return
     # V2-K：已选单张订单表 + 明确问收款时，本地只读计算，不发给模型、不弹窗。
     from . import order_flow
@@ -2971,7 +2997,9 @@ def _refresh_send_preview(app, subject):
     store = getattr(app, "store", None)
     draft = app.agent_input.get("1.0", "end-1c").strip()
     from . import ledger_chat, order_flow
-    if getattr(app, "office_attachment", None) is not None and app.loaded_subject is None \
+    if _local_reconciliation(app, draft):
+        label, description = "本地处理", "选择两张表并核对差异，不上传文件。"
+    elif getattr(app, "office_attachment", None) is not None and app.loaded_subject is None \
             and order_flow.is_order_request(draft) \
             and (getattr(app, "order_result", None) is not None or order_flow.is_order_intent(draft)):
         label, description = "本地处理", "只在本机读取这张订单表并统计收款，不上传原表、不发给模型。"

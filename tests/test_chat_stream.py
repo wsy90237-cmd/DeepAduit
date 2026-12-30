@@ -133,11 +133,15 @@ class StreamProtocolTests(unittest.TestCase):
 
 class StreamChatUiTests(unittest.TestCase):
     def setUp(self):
+        # Release prior Tk cycles on the GUI thread before starting transport workers.
+        import gc
+        gc.collect()
         try:
             app = tk.Tk()
         except tk.TclError as exc:
             self.skipTest(str(exc))
         self.addCleanup(app.destroy)
+        self.addCleanup(app.update_idletasks)
         app.geometry("900x650+0+0")
         app.pages = {"agent": tk.Frame(app)}
         app.pages["agent"].pack(fill="both", expand=True)

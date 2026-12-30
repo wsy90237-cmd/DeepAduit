@@ -153,6 +153,54 @@ class OrderUiTests(unittest.TestCase):
                         sheet_name="订单")
         self.assertEqual(self.app.order_result["net"], Decimal("160"))
 
+        self.say("这次不算配送费")
+        self.assertEqual(self.app.order_result["net"], 160)
+        self.assertEqual(self.app.order_mapping["amount"], "实付金额")
+
+    def test_replacement_during_confirmation_cannot_save_rule(self):
+        from tb_autofill import business_rules
+        path = self.pick()
+        self.say("今天卖了多少")
+
+        def replace(*args, **kwargs):
+            build_book(path, rows()[:1])
+            return True
+        with patch("tkinter.messagebox.askyesno", side_effect=replace):
+            self.say("以后都不算配送费")
+        self.assertIsNone(self.app.order_result)
+        self.assertFalse(business_rules.path_for(self.store).exists())
+        self.assertIn("已失效", chat_text(self.app))
+
+    def test_order_scope_and_unclear_requests(self):
+        path = self.pick()
+        self.assertNotEqual(order_flow.scope_from_path(path),
+                            order_flow.scope_from_path(path.parent / "other" / path.name))
+        with patch.object(order_stats, "compute") as compute:
+            for q in ("2026-02-29卖了多少", "不算配送费又要算配送费", "不算配送费和退款"):
+                order_flow.handle_message(self.app, q)
+            compute.assert_not_called()
+        for q in ("怎么申请收款码", "帮我写收款通知"):
+            self.assertFalse(order_flow.is_order_request(q))
+
+    def test_feedback_undo_targets_one_answer(self):
+        from tb_autofill import feedback
+        for answer in ("第一段回答", "第二段回答"):
+            agent_ui._append_message(self.app, "agent", answer)
+        holders = [w for w in self.app.agent_chat.winfo_children() if hasattr(w, "feedback")]
+        self.assertEqual(len(holders), 2)
+        holders[0].feedback["send"]("not_useful", "太长")
+        holders[1].feedback["send"]("useful")
+        next(w for w in holders[0].winfo_children() if w.cget("text") == "撤销").invoke()
+        items = feedback._load(feedback.path_for(self.store))["items"]
+        self.assertEqual([i["undone"] for i in items], [True, False])
+        self.assertEqual(items[0]["reason"], "太长")
+
+    def test_local_reconcile_only_in_free_chat(self):
+        self.assertTrue(agent_ui._local_reconciliation(self.app, "这两份哪里对不上？"))
+        self.assertFalse(agent_ui._local_reconciliation(self.app, "写份两表对账说明"))
+        self.pick()
+        self.assertFalse(agent_ui._local_reconciliation(self.app, "这两份哪里对不上"))
+
     def test_missing_column_does_not_compute(self):
         self.pick("朝阳店订单.xlsx", [(date(2026, 12, 30), "A", 100, "已付")],
                   headers=("日期", "订单号", "金额", "状态"))

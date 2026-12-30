@@ -12,9 +12,9 @@ from pathlib import Path
 import re
 import tkinter as tk
 
-from . import order_stats, theme, workspace_tools
+from . import order_stats, theme, workspace_tools, tasks
 
-_INTENT = re.compile(r"卖了多少|收款|收了多少钱|收了多少|进账|今天收了|订单收入|净收|营业收入"
+_INTENT = re.compile(r"卖了多少|收款(?:多少|合计|统计|总额|金额|[？?。]*$)|收了多少钱|收了多少|进账|今天收了|订单收入|净收|营业收入"
                      r"|(?:算|统计|看看|看一下|查一下|核对一下)(?:一下)?(?:今天|今日|昨天|明天)?的?(?:订单|收款)")
 _RULE_TALK = re.compile(r"配送费|运费|退款")
 _RULE_WORDS = ("不算", "别算", "不要算", "不计", "去掉", "扣除", "不计算", "要算", "算上", "计入", "加上", "包含")
@@ -45,7 +45,7 @@ def is_order_request(text):
         return False
     if any(word in value for word in ("对账", "对不上", "底稿", "审计", "凭证", "科目", "余额", "函证", "报告", "借款")):
         return False
-    if _INTENT.search(value):
+    if is_order_intent(value):
         return True
     # 跟话（如「今天先别算配送费」）只在已经算过订单收款时才算订单口令。
     if _RULE_TALK.search(value) and any(word in value for word in _RULE_WORDS):
@@ -64,10 +64,14 @@ def exclusions(text):
 def after_select(app):
     """选到单张 xlsx 后只做只读预览，不计算、不上传；歧义列留给用户点选。"""
     path = getattr(app, "office_attachment", None)
+    app.order_result = app.order_mapping = app.order_info = app.order_path = None
     if not path or Path(path).suffix.lower() != ".xlsx":
         return None
+    app.order_before = (None, None)
     try:
+        digest = tasks.fingerprint(path)
         info = order_stats.detect(path)
+        info["digest"] = digest
     except Exception:
         return None
     if not getattr(app, "order_scope", None):
@@ -89,7 +93,11 @@ def scope_from_path(path):
     import re as _re
     stem = Path(path).stem
     m = _re.match(r"^(.+?店)(?:订单|收款|流水)?$", stem)
-    return "shop:" + m.group(1) if m else None
+    if not m:
+        return None
+    import hashlib
+    folder = str(Path(path).resolve().parent).casefold()
+    return "shop:" + m.group(1) + "@" + hashlib.sha256(folder.encode()).hexdigest()[:16]
 
 
 def _looks_like_order(info):
@@ -176,13 +184,27 @@ def _route(app, route, *, ok=True, operations=0, elapsed_ms=0, chars=0, error=Fa
     return step
 
 
+def _valid_source(app, path, info):
+    try:
+        if (getattr(app, "office_attachment", None) == path
+                and info is getattr(app, "order_info", None)
+                and info.get("digest") == tasks.fingerprint(path)):
+            return True
+    except OSError:
+        pass
+    app.order_result = app.order_mapping = None
+    _say(app, "warning", "文件或选择已变化，旧结果已失效。请重新选择订单表。")
+    _route(app, "clarify", ok=None, operations=1)
+    return False
+
+
 def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None, instruction=None):
     """执行一次收款统计：本地计算 → 结果卡 → 待核与对应行。返回结果或 None。"""
     path = getattr(app, "order_path", None) or getattr(app, "office_attachment", None)
     if not path:
         return None
     info = getattr(app, "order_info", None) or after_select(app)
-    if not info:
+    if not info or not _valid_source(app, path, info):
         return None
     sheet = _mapping(info, sheet_name)
     if mapping is None:
@@ -193,6 +215,8 @@ def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None, instr
     mapping = {k: v for k, v in mapping.items() if v}
     if day is None:
         day, _ = order_stats.business_day(text)
+    if not day:
+        return None
     import time
     started = time.monotonic()
     explicit = exclude is not None
@@ -204,6 +228,8 @@ def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None, instr
         if parsed:
             # 文本里带了口令（且调用方没显式传排除集）时，按口令算这一次；「以后」要确认后才落盘。
             parsed, note = _apply_rules(app, text, getattr(app, "order_scope", None), day)
+            if not parsed:
+                return None
             if note:
                 _say(app, "sys", note)
         # 显式口令优先；没有口令时 _exclude_with 会取当天的「今天不算」再回落到长期规则。
@@ -217,24 +243,25 @@ def _run(app, text, mapping=None, sheet_name=None, day=None, exclude=None, instr
     app.order_exclude = set(exclude)
     app.order_day = day
     result = order_stats.compute(path, sheet["name"], mapping, day, exclude=set(exclude))
+    if not _valid_source(app, path, info):
+        return None
     result["exclude"] = sorted(set(exclude))
     app.order_result = result
     app.order_last_text = text
     if getattr(app, "order_stale", False):
         _say(app, "warning", "文件与上次不同，旧结论已作废，以下按当前文件重新核对。")
         app.order_stale = False
-    added = set(exclude) - before_exclude
-    if (before is not None and result["complete"] and previous["complete"] and before != result["net"] and set(exclude)
+    if (before is not None and result["complete"] and previous["complete"] and before != result["net"] and set(exclude) != before_exclude
             and result["day"] == getattr(app, "order_last_day", result["day"])):
         from . import business_rules
         parts = []
         excluded_totals = result.get("excluded_totals") or {}
-        for field in sorted(set(exclude)):
+        for field in sorted(set(exclude) - before_exclude):
             diff = excluded_totals.get(field, Decimal("0"))
             if diff:
                 parts.append(f"少算{business_rules.LABELS[field]} {_fmt(diff)}")
         if not parts:
-            parts.append(f"少收 {_fmt(before - result['net'])} 元")
+            parts.append("已恢复计入" + "、".join(business_rules.LABELS[f] for f in sorted(before_exclude - set(exclude))))
         _say(app, "sys", f"{_fmt(before)} → {_fmt(result['net'])}，" + "，".join(parts) + "。")
     # 卡片「撤销」用：记住本次之前的排除集合与净额。
     app.order_before = (before, before_exclude)
@@ -258,7 +285,7 @@ def _remember(app, text, path, result, day):
         return
     record = dict(getattr(app, "pending_task", None) or {})
     try:
-        if not record.get("input_fingerprint"):
+        if record.get("kind") != "order_receipt" or record.get("input_fingerprint") != app.order_info["digest"]:
             record = tasks.start(store, goal="订单收款统计", path=path, day=day.isoformat(), day_text=day.isoformat(),
                                  scope=tasks.scope_for(app, path))
         record.update(summary=result["summary"], day=day.isoformat(), day_text=day.isoformat(),
@@ -435,11 +462,14 @@ def _apply_rules(app, text, scope, day):
             note = "不知道是哪家店，这条只对本次生效；要长期保存请先选店铺范围。"
             instruction = dict(instruction, mode="this")
         else:
-            scope_label = scope.split(":", 1)[-1]
+            scope_label = scope.split(":", 1)[-1].split("@")[0]
             prompt = (f"把「{business_rules.LABELS[instruction['field']]}"
                       f"{'不算' if not instruction['value'] else '要算'}」保存为长期规则？\n"
-                      f"只对「{scope_label}」的同类收款统计生效，可以随时撤销、忘记；不改原表和已导出文件。")
+                      f"只对「{scope_label}」在当前文件夹的同类收款统计生效，可以随时撤销、忘记；不改原表和已导出文件。")
+            source, info = app.order_path, app.order_info
             if messagebox.askyesno("保存长期规则", prompt, parent=app):
+                if not _valid_source(app, source, info):
+                    return None, ""
                 business_rules.add(path, field=instruction["field"], scope=scope, value=instruction["value"])
                 note = f"已保存长期规则：{scope_label}的{business_rules.LABELS[instruction['field']]}"
                 note += "不算。" if not instruction["value"] else "要算。"
@@ -461,15 +491,26 @@ def handle_message(app, text, *, mapping=None, sheet_name=None, day=None):
     if info is None or getattr(app, "order_path", None) != path:
         info = after_select(app)
     if not info:
+        _say(app, "warning", "无法读取订单表，请重新选择有效的 xlsx 文件。")
+        _route(app, "clarify", ok=None)
         return None
     sheet = _mapping(info, sheet_name)
     day = _base_day(app, text, day)
+    from . import business_rules
+    if not day or (_RULE_TALK.search(text) and any(w in text for w in _RULE_WORDS) and not business_rules.parse(text)):
+        _say(app, "agent", "请检查日期后再算。" if not day else "请每次指定一项费用，并说明要算还是不算。")
+        _route(app, "clarify", ok=None, operations=1)
+        return None
+    if mapping is None and getattr(app, "order_result", None) is not None:
+        mapping = getattr(app, "order_mapping", None)
     if not sheet or sheet["hidden"] or sheet["duplicates"] or (not sheet_name and len(info["sheets"]) != 1):
         _say(app, "agent", "请选用只有一张可见订单表、列名不重复的文件。")
         _route(app, "clarify", ok=None, operations=1)
         return None
     if mapping is None and _need_choice(sheet) and set(order_stats.ROLES) <= (sheet["mapping"].keys() | sheet["candidates"].keys()):
         def chosen(values):
+            if getattr(app, "order_info", None) is not info or not _valid_source(app, path, info):
+                return
             _run(app, text, mapping=values, sheet_name=sheet["name"], day=day)
         app.order_pick = choose_dialog(app, info, chosen)
         _route(app, "clarify", ok=None, operations=1, chars=0)
@@ -570,8 +611,10 @@ def _show_card(app, result, *, rows_text=""):
     chat = app.agent_chat
     app.order_cards = [c for c in getattr(app, "order_cards", []) if _alive(c)]
     card_scope = getattr(app, "order_scope", None)
+    card_info = getattr(app, "order_info", None)
     def current_action(action):
         if ((action is not undo or getattr(app, "order_result", None) is result)
+                and getattr(app, "order_info", None) is card_info
                 and getattr(app, "order_scope", None) == card_scope
                 and getattr(app, "office_attachment", None) == getattr(app, "order_path", None)
                 and getattr(app, "loaded_subject", None) is None):
@@ -596,10 +639,9 @@ def _show_card(app, result, *, rows_text=""):
     chat.configure(state="disabled")
     app.order_card = card
     app.order_cards.append(card)
-    try:
-        agent_ui._scroll_latest(app)
-    except Exception:
-        pass
+    # Tk only knows the embedded card's final height after layout.
+    chat.update_idletasks()
+    agent_ui._scroll_latest(app)
     return card
 
 

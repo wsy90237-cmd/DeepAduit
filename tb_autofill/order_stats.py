@@ -47,7 +47,11 @@ def _money(value):
         return None
     if isinstance(value, (int, float)):
         return Decimal(str(value))
-    text = str(value).strip().replace(",", "")
+    text = str(value).strip()
+    if "," in text:
+        if not re.fullmatch(r"-?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?", text):
+            return None
+        text = text.replace(",", "")
     if not _NUM.fullmatch(text):
         return None
     try:
@@ -178,7 +182,7 @@ def business_day(text, today=None):
             year = int(m[1]) if m[1] else today.year
             return date(year, int(m[2]), int(m[3])), "date"
         except ValueError:
-            pass
+            return None, "invalid"
     return today, "今天"
 
 

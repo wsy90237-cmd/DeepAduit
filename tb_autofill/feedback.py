@@ -51,11 +51,11 @@ def record(path, verdict, reason=""):
     return item["id"]
 
 
-def undo(path):
+def undo(path, item_id=None):
     """撤销最后一条未撤销的记录；返回撤销的条目或 None。"""
     data = _load(path)
     for item in reversed(data["items"]):
-        if not item.get("undone"):
+        if not item.get("undone") and (item_id is None or item["id"] == item_id):
             item["undone"] = True
             _save(path, data)
             return item
@@ -101,35 +101,43 @@ def attach(chat, text):
         return None
     path = path_for(store)
     holder = tk.Frame(chat, bg=chat.cget("bg"))
-    state = {"id": None}
+    from . import theme
 
-    def say(text_value, tone=None):
+    def button(label, command):
+        widget = tk.Button(holder, text=label, command=command, relief="flat", bg=holder["bg"],
+                           fg=theme.MUTED, font=theme.font(9), bd=0, highlightthickness=0,
+                           cursor="hand2", padx=4, pady=1)
+        widget.pack(side="left")
+        return widget
+
+    def empty():
         for child in holder.winfo_children():
             child.destroy()
-        tk.Label(holder, text=text_value, bg=holder.cget("bg"), fg=tone or "#6B6257",
-                 font=("Microsoft YaHei UI", 9)).pack(side="left")
 
     def send(verdict, reason=""):
-        state["id"] = record(path, verdict, reason)
-        if verdict == "useful":
-            say("已记下")
-        elif reason:
-            say("已记下，下次按这个改")
-        else:
-            say("已记下")
-        for child in holder.winfo_children():
-            if child.cget("text") == "撤销":
-                child.configure(command=lambda: (undo(path), say("已撤销")))
+        item_id = record(path, verdict, reason)
+        empty()
+        tk.Label(holder, text=reason or "已记下", bg=holder["bg"], fg=theme.MUTED,
+                 font=theme.font(9)).pack(side="left")
+        button("撤销", lambda: (undo(path, item_id), choices()))
 
-    for label, verdict in (("有用", "useful"), ("没帮助", "not_useful")):
-        button = tk.Button(holder, text=label, command=lambda v=verdict: send(v), relief="flat",
-                           bg=holder.cget("bg"), fg="#6B6257", font=("Microsoft YaHei UI", 9),
-                           bd=0, highlightthickness=0, cursor="hand2", padx=4, pady=1)
-        button.pack(side="left")
-    undo_button = tk.Button(holder, text="撤销", command=lambda: (undo(path), say("已撤销")), relief="flat",
-                            bg=holder.cget("bg"), fg="#6B6257", font=("Microsoft YaHei UI", 9),
-                            bd=0, highlightthickness=0, cursor="hand2", padx=4, pady=1)
-    undo_button.pack(side="left")
+    def reason_menu():
+        menu = tk.Menu(holder, tearoff=False, font=theme.font(10))
+        for reason in REASONS:
+            menu.add_command(label=reason, command=lambda r=reason: send("not_useful", r))
+        menu.add_separator()
+        menu.add_command(label="不选原因", command=lambda: send("not_useful"))
+        try:
+            menu.tk_popup(holder.winfo_rootx(), holder.winfo_rooty()+holder.winfo_height())
+        finally:
+            menu.destroy()
+
+    def choices():
+        empty()
+        button("有用", lambda: send("useful"))
+        button("没帮助", reason_menu)
+
+    choices()
     chat.window_create("end", window=holder, padx=6, pady=1)
     holder.feedback = {"send": send, "undo": undo, "path": path}
     return holder

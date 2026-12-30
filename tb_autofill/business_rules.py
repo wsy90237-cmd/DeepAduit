@@ -49,12 +49,15 @@ def parse(text):
     field = None
     for key, words in (("delivery", ("配送费", "运费")), ("refund", ("退款",))):
         if any(w in value for w in words):
+            if field:
+                return None
             field = key
-            break
     if not field:
         return None
     negative = any(w in value for w in ("不算", "别算", "不要算", "不计", "去掉", "扣除", "不计算"))
-    positive = any(w in value for w in ("要算", "算上", "计入", "加上", "包含"))
+    positive = any(w in value.replace("不要算", "").replace("不计入", "") for w in ("要算", "算上", "计入", "加上", "包含"))
+    if negative and positive:
+        return None
     if not negative and not positive:
         return None
     want = positive and not negative
@@ -141,7 +144,7 @@ def apply_instruction(store_path, text, *, scope, day, today=None):
     intent = parse(text)
     if not intent:
         return None
-    today = today or _date(2026, 12, 30)
+    today = today or _date.today()
     path = path_for(type("S", (), {"path": store_path})())
     result = {"field": intent["field"], "value": intent["value"], "mode": intent["mode"],
               "scope": scope, "day": day, "saved": False, "rule": None}
