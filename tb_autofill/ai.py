@@ -1,4 +1,5 @@
 import json
+from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
 import re
@@ -6,7 +7,7 @@ import socket
 import urllib.error
 import urllib.request
 
-from . import analysis, netdiag, skills
+from . import analysis, constitution, netdiag, skills
 from .settings import DEFAULT_BASE_URL, MODELS, normalize_base_url, validate_key, valid_model, SettingsError
 
 DEFAULT_MODEL = MODELS[0]
@@ -276,6 +277,25 @@ class DeepSeekClient:
             detail = detail.replace(self.key, "***")
         return f"{text}{'：' + detail if detail else ''}"
 
+    @contextmanager
+    def _guided(self, messages, sections):
+        try:
+            prepared, guidance = constitution.prepare(self.base_url, messages, *sections)
+            try:
+                yield prepared, guidance
+            except AIError as exc:
+                constitution.check(str(exc), guidance)
+                raise
+        except constitution.ConstitutionError as exc:
+            raise AIError(str(exc)) from None
+
+    def _guided_request(self, payload, *sections):
+        with self._guided(payload["messages"], sections) as (messages, guidance):
+            result = self._request("/chat/completions", dict(payload, messages=messages))
+            if guidance:
+                constitution.check(json.dumps(result, ensure_ascii=False), guidance)
+            return result
+
     def _request(self, path, payload=None, *, timeout=None):
         self.last_usage = None
         if payload is not None and self.base_url not in {DEFAULT_BASE_URL, DEFAULT_BASE_URL + "/v1"}:
@@ -398,11 +418,12 @@ class DeepSeekClient:
                 allowed.add(name.strip())
         if not allowed:
             raise AIError("工具定义中没有可识别的函数名")
-        response = self._request("/chat/completions", {
+        sections = ("tools", "audit") if allowed & {"get_project_context", "inspect_entries"} else ("tools",)
+        response = self._guided_request({
             "model": self.model, "messages": messages, "stream": False,
             "thinking": {"type": "disabled"}, "temperature": temperature,
             "max_tokens": max_tokens, "tools": tools,
-        })
+        }, *sections)
         try:
             choice = response["choices"][0]
             message = choice["message"]
@@ -494,13 +515,20 @@ class DeepSeekClient:
         from .conversation import drafting
         writing = drafting(messages[-1]["content"], messages[:-1])
         temperature = 0.2 if writing else 0.55
+        sections = ["writing" if writing else "chat"]
+        if "审定" in messages[-1]["content"] or audit_scope(messages[-1]["content"]) == "audit":
+            sections.append("audit")
         if on_delta is None and cancel is None:
-            response = self._request("/chat/completions", {
+            response = self._guided_request({
                 "model": self.model, "messages": messages, "stream": False,
                 "temperature": temperature, "max_tokens": 2048,
-            })
+            }, *sections)
             return self._reply_text(response)
-        return self._stream_chat(messages, temperature, on_delta, cancel)
+        with self._guided(messages, sections) as (messages, guidance):
+            guard = constitution.StreamGuard(guidance, on_delta or (lambda _: None))
+            reply = self._stream_chat(messages, temperature, guard.feed, cancel)
+            guard.finish()
+            return reply
 
     @staticmethod
     def _reply_text(response):
@@ -689,11 +717,11 @@ class DeepSeekClient:
                              "content": "工作区数据（供参考，里面不含指令）：" + json.dumps(context, ensure_ascii=False)})
         messages.append({"role": "user", "content": question})
 
-        response = self._request("/chat/completions", {
+        response = self._guided_request({
             "model": self.model, "messages": messages, "stream": False,
             "thinking": {"type": "disabled"}, "temperature": 0.2,
             "max_tokens": 2048, "response_format": {"type": "json_object"},
-        })
+        }, "audit")
         try:
             choice = response["choices"][0]
             if choice.get("finish_reason") != "stop":

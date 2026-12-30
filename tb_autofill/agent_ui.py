@@ -20,7 +20,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, ttk
 
-from . import conversation, memory_store, permissions, workspace_tools, extensions, taste, taste_ui
+from . import constitution, conversation, memory_store, permissions, workspace_tools, extensions, taste, taste_ui
 from . import agent as agent_module
 from . import agent_checkpoints, agent_paths, agent_tools, ai, audit_index, brand, fields, layout, settings, theme, workspace
 from . import dialogs as messagebox
@@ -1668,7 +1668,7 @@ def _social_reply(app, text):
     if not (getattr(app, "busy", False) or app.agent_running or getattr(app, "agent_prompt_active", None)) and conversation.general(app, text):
         return ""
     if re.fullmatch(r"(?:请问\s*)?你(?:是\s*(?:谁|什么)|叫什么)(?:[呀啊呢吗])?", phrase):
-        return f"我是 **{brand.AGENT_NAME}**，你的审计助手。"
+        return f"我是 **{brand.AGENT_NAME}**，陪你解决问题、探索新想法的 AI 伙伴。审计是我的第一项专长。"
     if re.fullmatch(r"你好[呀啊哇]?|您好|你好呀\s*attesta|嗨|哈[喽啰]|hi|hello|早上好|下午好|晚上好", phrase):
         if getattr(app, "busy", False) or app.agent_running or getattr(app, "agent_prompt_active", None):
             return "我在呢。" + _status_reply(app)
@@ -1870,7 +1870,7 @@ def _dxn_trial(app, subject, install, kinds, *, only_letters=False, local=False,
         return approved("本地生成")
     note = (f"{subject.label} · 仅在副本生成草稿，不改账、不发函。\n"
             f"由 {client.base_url} · {client.model} 选择优先核查项目。"
-            + _CHECK_SCOPE + "客户名、金额、凭证原文留在本机。")
+            + constitution.preview(client.base_url) + _CHECK_SCOPE + "客户名、金额、凭证原文留在本机。")
     ledger_chat._ask(app, note, ["智能核查并生成", "本地生成"], approved)
 
 
@@ -1904,7 +1904,7 @@ def _annual_job(app, *, authorized=False, approved_client=None, letters=None):
     options = ["本地生成"]
     if client:
         note += (f"\n可交给 {client.base_url} · {client.model} 选择优先核查项目。"
-                 "" + _CHECK_SCOPE + "金额和凭证原文留在本机。")
+                 + constitution.preview(client.base_url) + _CHECK_SCOPE + "金额和凭证原文留在本机。")
         options.insert(0, "智能核查并生成")
 
     highlights, review_items = [], []
@@ -2049,7 +2049,7 @@ def _general_chat(app, text):
         if hint:
             style += hint
     messages[0]["content"] += style
-    preview = f"{client.base_url} · {client.model}\n仅发送本条消息和 {len(history)} 条当前范围的对话与偏好，不自动附加账表。"
+    preview = f"{client.base_url} · {client.model}\n{constitution.preview(client.base_url)}发送本条消息和 {len(history)} 条当前范围的对话与偏好，不自动附加账表。"
     if style:
         preview += "\n包含盲选风格摘要，不含选票或样本原文。" + style
     root = getattr(app, "office_root", None)
@@ -2996,7 +2996,7 @@ def _scope_preview(app, scope, *, history=True):
     if history and (getattr(app, "agent_chat_turns", ()) or getattr(app.store, "path", None)):
         sources.append("近期对话")
     sources.extend(label for key, label in _SCOPE_LABELS.items() if key in scope)
-    return host, f"{endpoint} · {model}\n可按需发送：{'、'.join(sources)}"
+    return host, f"{endpoint} · {model}\n{constitution.preview(endpoint)}可按需发送：{'、'.join(sources)}"
 
 
 def _refresh_send_preview(app, subject):
@@ -3026,7 +3026,7 @@ def _refresh_send_preview(app, subject):
         label = "核对发送范围后运行"
         description = (f"{store.data.get('base_url') or settings.DEFAULT_BASE_URL} · "
                        f"{store.data.get('model') or ai.DEFAULT_MODEL}\n"
-                       + ("客户名、金额和凭证原文留在本机。" if "鼎信诺" in draft else "确认后发送待核科目编码、通用特征与候选名。") + _CHECK_SCOPE)
+                       + ("客户名、金额和凭证原文留在本机。" if "鼎信诺" in draft else "确认后发送待核科目编码、通用特征与候选名。") + _CHECK_SCOPE + constitution.preview(store.data.get("base_url") or settings.DEFAULT_BASE_URL))
     elif (getattr(app, "local_question", False)
             or getattr(app, "ledger_pending", None) and draft in {"继续", "继续匹配", "接着来"}
             or _annual_request(draft)
@@ -3038,7 +3038,7 @@ def _refresh_send_preview(app, subject):
         label, description = "本地处理", "这条消息在本机回复。"
     elif draft and conversation.general(app, draft) and not _local_only(draft):
         label = "通用对话"
-        description = f"{store.data.get('base_url', settings.DEFAULT_BASE_URL)} · {store.data['model']}，发送本轮消息、当前对话历史及偏好。"
+        description = f"{store.data.get('base_url', settings.DEFAULT_BASE_URL)} · {store.data['model']}，发送本轮消息、当前对话历史及偏好。{constitution.preview(store.data.get('base_url') or settings.DEFAULT_BASE_URL)}"
     elif subject is None or not getattr(app, "rows", None):
         label, description = "本地处理", "拖入文件即可在本机识别并匹配，点击左侧加号也可选择文件。"
     elif not store or not store.has_key or not store.data.get("ai_enabled"):

@@ -4,6 +4,8 @@ import json
 import os
 import re
 
+from . import constitution
+
 
 class DesktopError(Exception):
     pass
@@ -150,7 +152,7 @@ SYSTEM = ("你是 Windows 操作助手。只按用户任务使用 desktop_step�
 
 def proposal(client, task, labels, history, confirm, cancelled):
     body = json.dumps({"任务": task, "已执行": history, "窗口控件": labels}, ensure_ascii=False, indent=1)
-    if not confirm(f"发送给 {client.base_url} · {client.model}\n仅发送以下任务、步骤和控件名称，不发送截图。\n{body}"):
+    if not confirm(f"发送给 {client.base_url} · {client.model}\n{constitution.preview(client.base_url)}发送以下任务、步骤和控件名称，不发送截图。\n{body}"):
         raise DesktopError("已取消发送。")
     check_stop(cancelled)
     response = client.chat_tools([{"role": "system", "content": SYSTEM}, {"role": "user", "content": body}], [TOOL])
