@@ -1668,7 +1668,7 @@ def _social_reply(app, text):
     if not (getattr(app, "busy", False) or app.agent_running or getattr(app, "agent_prompt_active", None)) and conversation.general(app, text):
         return ""
     if re.fullmatch(r"(?:请问\s*)?你(?:是\s*(?:谁|什么)|叫什么)(?:[呀啊呢吗])?", phrase):
-        return f"我是 **{brand.AGENT_NAME}**，陪你解决问题、探索新想法的 AI 伙伴。审计是我的第一项专长。"
+        return f"我是 **{brand.AGENT_NAME}**，陪你解决问题、探索新想法的 AI 伙伴。"
     if re.fullmatch(r"你好[呀啊哇]?|您好|你好呀\s*attesta|嗨|哈[喽啰]|hi|hello|早上好|下午好|晚上好", phrase):
         if getattr(app, "busy", False) or app.agent_running or getattr(app, "agent_prompt_active", None):
             return "我在呢。" + _status_reply(app)

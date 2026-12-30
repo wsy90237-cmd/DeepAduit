@@ -12,7 +12,7 @@ import win32crypt
 
 def main():
     source = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
-    for field in ("book", "core", "chat", "writing", "audit", "tools"):
+    for field in ("book", "core", "chat", "imagination", "writing", "audit", "tools"):
         if not isinstance(source.get(field), str) or not source[field].strip():
             raise ValueError(field)
     key = AESGCM.generate_key(bit_length=256)

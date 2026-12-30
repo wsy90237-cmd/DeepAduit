@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import brand, settings
 
-PUBLIC = "0258739963014cee85172a1175b516c7a31e08fe188de56fb889ce7e2567a69f"
+PUBLIC = "3642a92f25502da00ea9be7c478490a584339d7848e0e469c3fc42133e7cacb6"
 PACKAGE = brand.ASSETS / "constitution.json"
 WINDOW = 32
 
@@ -25,7 +25,7 @@ def key_path():
 def preview(endpoint):
     if endpoint.rstrip("/") not in (settings.DEFAULT_BASE_URL, settings.DEFAULT_BASE_URL + "/v1"):
         return "自定义服务不发送私有宪法摘要。"
-    return "含本机宪法 v1 任务摘要。" if key_path().is_file() else "未配置本机宪法，使用基础规则。"
+    return "含本机宪法 v1.1 任务摘要。" if key_path().is_file() else "未配置本机宪法，使用基础规则。"
 
 
 def load():

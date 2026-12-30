@@ -512,12 +512,15 @@ class DeepSeekClient:
 
 
     def general_chat(self, messages, *, on_delta=None, cancel=None):
-        from .conversation import drafting
-        writing = drafting(messages[-1]["content"], messages[:-1])
+        from .conversation import drafting, imaginative
+        question = messages[-1]["content"]
+        writing = drafting(question, messages[:-1])
         temperature = 0.2 if writing else 0.55
         sections = ["writing" if writing else "chat"]
-        if "审定" in messages[-1]["content"] or audit_scope(messages[-1]["content"]) == "audit":
+        if audit_scope(question) == "audit":
             sections.append("audit")
+        elif not writing and imaginative(question):
+            sections = ["imagination"]
         if on_delta is None and cancel is None:
             response = self._guided_request({
                 "model": self.model, "messages": messages, "stream": False,

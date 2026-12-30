@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from tb_autofill import ai, constitution as policy, conversation
 
 DOC = dict(core="".join(chr(0x5000 + i) for i in range(90)), book="private book",
-           chat="chat tone", writing="writing tone", audit="audit tone", tools="tool tone")
+           chat="chat tone", imagination="dream tone", writing="writing tone", audit="audit tone", tools="tool tone")
 MESSAGES = [{"role": "system", "content": "base"}, {"role": "user", "content": "你好"}]
 
 
@@ -40,6 +40,23 @@ class PolicyTests(unittest.TestCase):
         self.client.converse("核对余额")
         self.assertIn("audit tone", self.calls[-1]["messages"][0]["content"])
         self.assertNotIn(DOC["book"], str(self.calls))
+
+    def test_imagination_and_professional_scopes(self):
+        for question, expected in (("如果能和我去深海，你想做什么？", "imagination"),
+                                   ("如果今天下雨，怎么出门？", "chat"),
+                                   ("如果缺审定数，你会选择怎么处理？", "audit"),
+                                   ("帮我写一句关于雨的文案", "writing"),
+                                   ("可以用账面期初代替审定数吗？", "audit")):
+            with self.subTest(question=question):
+                self.client.general_chat(conversation.messages(question, [], "test"))
+                system = self.calls[-1]["messages"][0]["content"]
+                self.assertIn(DOC[expected], system)
+                if expected != "audit":
+                    self.assertNotIn(DOC["audit"], system)
+                    self.assertNotIn("审计", system)
+                else:
+                    self.assertNotIn(DOC["imagination"], system)
+                    self.assertIn(conversation.AUDIT_RULE, system)
 
     def test_custom_host_and_unconfigured(self):
         self.client.base_url = "https://api.deepseek.com.example.org"

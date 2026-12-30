@@ -1,12 +1,14 @@
 # Attesta
 
-## 本机宪法 v1
+## 本机宪法 v1.1
+
+第九章「关于好奇心、勇气与浪漫」用于对话和创作。通用身份不预设职业，审计执行保留专业要求。v1.1 沿用 v1 加密封装格式。
 
 Windows 源码版在发出请求前，按场景选择共同使命与聊天、代写、审计或工具指引。仅 DeepSeek 官方端点及其 /v1 路径使用私有摘要。发送预览提示是否配置，服务方可读到本次摘要。完整正文不作为模型消息，注入时复制系统消息，不写回原对话或任务检查点。连接探测、纯本地规则和独立的结构化填表请求不经过这条路径。盲选偏好继续独立生效。
 
 受保护资源位于 `tb_autofill/assets/constitution.json`。先以代码固定的 Ed25519 公钥验签，再用当前用户 DPAPI 解封本机 AES-256-GCM 密钥。存在密钥但验证失败时停止本次请求。新设备、其他 Windows 账号或缺失密钥时，使用基础规则。Git 同步和复制安装目录不会迁移授权。输出检查阻止连续 32 字的摘要原文回显，无法防范改写、编码、内存读取或替换程序。授权和金额校验仍由本地工具负责。
 
-维护者在可信环境中从标准输入向 `python tools/seal_constitution.py` 提供 UTF-8 JSON，六个非空字符串字段为 book、core、chat、writing、audit、tools。仅在批准换版时运行。每次生成新的签名密钥对与内容密钥，替换密文后将输出的公钥更新到 `tb_autofill/constitution.py` 的 PUBLIC，再重启进程。签名私钥不落盘。密钥文件位于 `%LOCALAPPDATA%/ZSZH-TB/constitution/<公钥>.dpapi`。切勿提交明文和密钥。更新前应保留受控的独立备份，丢失用户密钥时仅凭仓库无法还原正文。未提供跨设备自动发放密钥的服务。
+维护者在可信环境中从标准输入向 `python tools/seal_constitution.py` 提供 UTF-8 JSON，七个非空字符串字段为 book、core、chat、imagination、writing、audit、tools。仅在批准换版时运行。每次生成新的签名密钥对与内容密钥，替换密文后将输出的公钥更新到 `tb_autofill/constitution.py` 的 PUBLIC，再重启进程。签名私钥不落盘。密钥文件位于 `%LOCALAPPDATA%/ZSZH-TB/constitution/<公钥>.dpapi`。切勿提交明文和密钥。更新前应保留受控的独立备份，丢失用户密钥时仅凭仓库无法还原正文。未提供跨设备自动发放密钥的服务。
 
 用 `python -m unittest discover -s tests -p test_constitution.py` 运行合成数据测试。用 `python -c "from tb_autofill.constitution import load; print(bool(load()))"` 检查当前账号能否读取本机版本，不打印正文。
 
