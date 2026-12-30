@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from . import computer
 
-from . import ai, office, permissions, review_table
+from . import ai, cross_office, office, permissions, review_table
 from . import conversation
 from .conversation import CHARTER
 
@@ -26,6 +26,7 @@ ACTIONS = {
     "review_transfers": '筛查资金往来 Excel 异常线索并生成可复核底稿。name 为源文件名；data 为 JSON 字符串 {"output":"输出.xlsx","template":"可选模板.xlsx","confirm":false}',
     "dedupe_table": '对报名/名单 Excel 去重并标出冲突，生成新文件。name 为源文件名；data 为 JSON 字符串 {"output":"输出.xlsx","confirm":false}',
     "resume_review": '继续待确认或受阻的复核任务。name 为输出文件名或任务编号；data 可选 {"output":"输出.xlsx","confirm":true}',
+    "cross_office": '在授权目录完成跨软件交付并回读核对。name 为来源文件名；data 为 JSON 字符串 {"output":"报告.docx","group":"分组列","amount":"金额列","title":"标题","confirm":false,"undo":false}',
 }
 
 
@@ -211,6 +212,48 @@ def _review_action(action, name, data, question, root, policy, cancelled, create
     return _review_result(task, created)
 
 
+def _cross_office_action(name, data, question, root, policy, cancelled, created, checkpoint_dir=None):
+    """跨软件交付入口：校验授权文件名，调用本地任务流程与撤销。"""
+    options = _json_options(data)
+    if options is None:
+        return "参数不正确：data 需为 JSON 对象。"
+    if not policy.allow("create"):
+        raise PermissionError
+    co_dir = (Path(checkpoint_dir) / "cross_office") if checkpoint_dir else cross_office.default_checkpoint_dir()
+    if options.get("undo"):
+        output = str(options.get("output") or name or "").strip()
+        if not output:
+            return "请提供要撤销的输出文件名。"
+        result = cross_office.undo(output, root=root, checkpoint_dir=co_dir,
+                                   policy=policy, question=question)
+        if result.get("status") == "undone":
+            target = root / output
+            if target in created:
+                created.remove(target)
+            return "已撤销 " + output + "，原件保留。"
+        return "未撤销：" + str(result.get("message", "请人工核对。"))
+    output = options.get("output")
+    if not isinstance(output, str) or not output.strip():
+        return "请先明确输出文件名（如 交付报告.docx），未写入任何文件。"
+    output = output.strip()
+    if output not in question:
+        return "输出文件名需来自用户明确要求，未写入任何文件。"
+    confirmed = bool(options.get("confirm")) or bool(_CONFIRM_WORDS.search(question))
+    if cancelled.is_set():
+        raise ai.AIError("已停止。")
+    task = cross_office.run(name, output, root=root, group=options.get("group"),
+                            amount=options.get("amount"), title=options.get("title", ""),
+                            confirm=confirmed, checkpoint_dir=co_dir, policy=policy,
+                            cancelled=cancelled, question=question)
+    text = cross_office.describe_task(task)
+    if task.get("status") == "done":
+        artifact = root / output
+        if artifact not in created:
+            created.append(artifact)
+        text += "\n已写入 " + output + "（原件未修改）"
+    return text
+
+
 def run(client, messages, root, policy, confirm, cancelled, extension=None, attachment=None, created=None, *, style="", results=None, project=None, checkpoint_dir=None):
     actions = dict(ACTIONS)
     question = messages[-1].get("content", "")
@@ -240,7 +283,9 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
     messages[0]["content"] += ("按列汇总 Excel 金额必须优先用 group_sum 读全表，不能用节选手工相加。"
                                "按原始单位转述金额，未标明币种的数字禁止添加元或货币符号。输出文件名必须来自用户原话。data 中 group 和 amount 用表头实际列名。"
                                "资金往来异常复核用 review_transfers，活动报名等去重冲突用 dedupe_table；"
-                               "未获用户明确确认时 confirm 为 false，先返回计划与待确认项；用户确认后用 resume_review 继续，不重复读取来源。")
+                               "未获用户明确确认时 confirm 为 false，先返回计划与待确认项；用户确认后用 resume_review 继续，不重复读取来源。"
+                               "跨软件交付（如把 Excel 汇总生成 Word/PDF/PPT/Excel 文件）用 cross_office，"
+                               "data 可带 group/amount/title/confirm/undo；撤销本次产物用 cross_office 且 undo 为 true，原件始终保留。")
     if attachment:
         messages[0]["content"] += f"已选单个文件，读取和汇总统一使用别名 input{attachment.suffix.lower()}。"
     messages[0]["content"] += style
@@ -277,6 +322,12 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
                     outputs.extend("\n" + line for line in str(result).splitlines() if line.strip())
                     if cancelled.is_set():
                         raise ai.AIError("已停止。")
+                elif action == "cross_office":
+                    result = _cross_office_action(name, data, question, root, policy,
+                                                  cancelled, created, checkpoint_dir)
+                    outputs.extend("\n" + line for line in str(result).splitlines() if line.strip())
+                    if cancelled.is_set():
+                        raise ai.AIError("已停止。")
                 elif action == "group_sum":
                     info = {}
                     result, output = summarize(root, name, data, policy, question, cancelled, info=info)
@@ -307,7 +358,10 @@ def run(client, messages, root, policy, confirm, cancelled, extension=None, atta
             except PermissionError:
                 return "操作未获授权，已停止。" + "".join(outputs)
             except Exception as exc:
+                diag = cross_office.diagnose(exc)
                 result = "操作失败，检查文件及参数。" + type(exc).__name__
+                if diag["popup"]:
+                    result += "\n可能出现的弹窗：" + diag["popup"] + "\n建议：" + diag["suggestion"]
             if len(str(result)) > 6000:
                 result = str(result)[:5870] + "\n【仅展示部分结果，不能视为完整明细】"
             result = str(result)
