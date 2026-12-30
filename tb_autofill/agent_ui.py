@@ -455,9 +455,10 @@ def build(app):
                          font=theme.font(10), cursor="hand2")
 
     def attachment_options():
-        from . import order_flow, reconcile_ui
+        from . import desktop_ui, order_flow, reconcile_ui
         actions = [("添加账表或模板…", lambda: ledger_chat.browse(app)),
                    ("分析单个文件…", select_file),
+                   ("操控电脑…", lambda: desktop_ui.show(app)),
                    ("两表对账…", lambda: reconcile_ui.open_dialog(app)),
                    ("算一下今天的订单", lambda: order_flow.start_from_button(app)),
                    ("取消本轮授权" if getattr(app, "office_root", None) else "选择办公目录…", select_office),
@@ -2180,6 +2181,10 @@ def _general_chat(app, text):
     app._async("正在回复…", work, finish, guard_context=False, on_error=finish)
 
 
+def _desktop_command(text):
+    return re.fullmatch(r"(?:操控电脑|电脑操作|/desktop)(?:[：:\s]+(.*))?", text.strip(), re.S)
+
+
 def _local_reconciliation(app, text):
     if app.loaded_subject or getattr(app, "office_root", None):
         return False
@@ -2218,6 +2223,12 @@ def _send(app):
         respond(text)
         return
     if getattr(app, "agent_prompt_active", None) is not None:
+        return
+    if command := _desktop_command(text):
+        from . import desktop_ui
+        if desktop_ui.show(app, command[1] or "") is not None:
+            app.agent_input.delete("1.0", "end")
+            _sync_send_state(app)
         return
     if _local_reconciliation(app, text):
         from . import reconcile_ui
@@ -2997,7 +3008,9 @@ def _refresh_send_preview(app, subject):
     store = getattr(app, "store", None)
     draft = app.agent_input.get("1.0", "end-1c").strip()
     from . import ledger_chat, order_flow
-    if _local_reconciliation(app, draft):
+    if _desktop_command(draft):
+        label, description = "选择窗口", "打开电脑操作面板。发送控件信息或执行操作前会另行确认。"
+    elif _local_reconciliation(app, draft):
         label, description = "本地处理", "选择两张表并核对差异，不上传文件。"
     elif getattr(app, "office_attachment", None) is not None and app.loaded_subject is None \
             and order_flow.is_order_request(draft) \

@@ -252,14 +252,14 @@ def select_file(app, *, title="选择这次要分析的文件", types=None):
     return None
 
 
-def ask(app, cancelled, message):
+def ask(app, cancelled, message, *, title="确认工具范围"):
     from . import dialogs
     ready = threading.Event()
     answer = []
     def show():
         try:
             if not cancelled.is_set():
-                answer.append(dialogs.askyesno("确认工具范围", message, parent=app))
+                answer.append(dialogs.askyesno(title, message, parent=app))
         finally:
             ready.set()
     app._post(show)

@@ -7,7 +7,7 @@ APP_NAME = "Attesta"
 PRODUCT_MODULES = (
     "taste", "taste_samples", "taste_ui",
     "conversation", "permissions", "office", "memory_store", "workspace_tools", "extensions", "computer",
-    "confirmations", "voucher_review",
+    "desktop", "desktop_ui", "confirmations", "voucher_review",
     'auto_project', 'auto_intake_ui', 'excel_source', 'excel_review', 'excel_suggestions', 'trial_balance', 'audit_job', 'excel_ui',
     "ai", "analysis", "audit_index", "auditlog", "brand", "connections", "dialogs", "dxn", "dxn_paper",
     "dxn_programs", "dxn_templates", "fields", "gui", "knowledge", "knowledge_ui", "layout", "matching",

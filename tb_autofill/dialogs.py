@@ -267,13 +267,15 @@ def askyesno(title, message="", *, parent=None, **_options):
     labels = {
         "发送给模型": ("确认发送", "取消"),
         "确认工具范围": ("允许本次", "取消"),
+        "确认电脑操作": ("允许本次", "取消"),
         "让模型出题": ("生成新题", "取消"),
         "清空偏好": ("清空记录", "取消"),
     }
     yes, no = labels.get(title, ("是", "否"))
     return _open("ask", title, message,
                  [("yes", yes, "primary"), ("no", no, "secondary")],
-                 {"yes": True, "no": False}, parent=parent, default="yes", cancel="no")
+                 {"yes": True, "no": False}, parent=parent,
+                 default="no" if title == "确认电脑操作" else "yes", cancel="no")
 
 
 def askokcancel(title, message="", *, parent=None, **_options):
